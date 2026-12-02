@@ -168,7 +168,7 @@ install_modules() {
 
 start_server() {
     step "starting Odoo"
-    if ! dc up -d --wait odoo >/dev/null 2>&1; then
+    if ! dc up -d odoo >/dev/null 2>&1 || ! python3 "$ENGINE_DIR/hlib.py" wait-odoo; then
         redpen env "Odoo container did not become healthy" \
             "The server crashed at startup or /web/health never answered." \
             "Read: odoo-harness compose logs odoo. Fix the first error, then re-run odoo-harness init."

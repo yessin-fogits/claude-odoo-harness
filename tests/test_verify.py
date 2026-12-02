@@ -330,8 +330,58 @@ def test_cross_component_names_shared_files(hrepo):
     hrepo.commit("add feature")
     hrepo.feature("start", "F-T1-1")
     (hrepo.path / "notes.log").write_text("x")
+    hrepo.commit("a shared file, committed on the task branch")
     result = hrepo.feature("verify", "F-T1-1")
     assert "cross-component change (shared files notes.log)" in result.stdout
+
+
+def test_untracked_scratch_files_do_not_force_the_full_e2e_suite(hrepo):
+    """Notes and logs an agent writes next to the code (here the output of verify itself) are
+    not part of the change: the feature's own e2e file runs, not the whole suite."""
+    add_feature(hrepo)
+    hrepo.commit("add feature")
+    hrepo.feature("start", "F-T1-1")
+    thing = hrepo.path / "extra-addons/client/demo_mod/models/thing.py"
+    thing.write_text(thing.read_text() + "\n")
+    (hrepo.path / ".techlead/T1").mkdir(parents=True)
+    (hrepo.path / ".techlead/T1/verify.log").write_text("x")
+    result = hrepo.feature("verify", "F-T1-1")
+    assert result.returncode == 0, result.stderr
+    assert "not part of the change: .techlead/T1/verify.log" in result.stdout
+    assert "full e2e suite required" not in result.stdout
+    e2e_call = [c for c in hrepo.calls() if "pytest" in c][0]
+    assert e2e_call[e2e_call.index("pytest") + 1] == "e2e/test_T1_1_thing.py"
+
+
+def test_untracked_code_still_counts(hrepo, monkeypatch):
+    """A new module, a new e2e helper or a new file of a third-party addon is code: untracked
+    or not, it is part of the change."""
+    monkeypatch.setattr(verify.hlib, "REPO_ROOT", hrepo.path)
+    env = {"CUSTOM_ADDONS": "extra-addons/client", "THIRD_PARTY_ADDONS": "extra-addons/oca"}
+    files = {"notes/x.log", "e2e/helpers.py", "extra-addons/oca/web_x/models.py",
+             f"{MOD}/models/new.py", "Dockerfile"}
+    untracked = files - {"Dockerfile"}
+    assert verify.scratch_files(env, files, untracked) == ["notes/x.log"]
+
+
+def test_report_times_each_layer_and_step(hrepo):
+    result = hrepo.verify()
+    assert result.returncode == 0, result.stderr
+    assert re.search(r"verification passed in \d+\.\d s", result.stdout)
+    report = json.loads((hrepo.path / ".harness/last-verify.json").read_text())
+    assert report["duration_s"] >= 0
+    assert all("duration_s" in layer for layer in report["layers"].values())
+    steps = [s["step"] for s in report["steps"]]
+    assert {"odoo-tests", "restart", "wait-healthy", "e2e"} <= set(steps)
+
+
+def test_restart_waits_for_health_without_up_wait(hrepo):
+    """`up --wait` waits for the container healthcheck (every 10 s): the harness polls
+    /web/health itself."""
+    assert hrepo.verify().returncode == 0
+    calls = hrepo.calls()
+    assert not [c for c in calls if "up" in c and "--wait" in c and "odoo" in c]
+    assert [c for c in calls if "exec" in c and "/web/health" in " ".join(c)]
 
 
 ODOO17_FAILED_LOG = """\

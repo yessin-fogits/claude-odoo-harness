@@ -24,6 +24,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -61,17 +62,48 @@ class LayerFailed(Exception):
     pass
 
 
+# Duration of each compose step of this run, in order: [{"step": log name, "seconds": s}]. The
+# report keeps them, and the end of the run names the slowest ones.
+TIMINGS = []
+
+
 # --- process helpers ----------------------------------------------------------
 
 def run_logged(args, log_path, extra_env=None):
     """Run a compose sub-command, save its combined output, return (rc, output)."""
+    started = time.monotonic()
     proc = subprocess.run(hlib.compose_cmd() + args, cwd=hlib.REPO_ROOT,
                           env={**hlib.compose_env(), **(extra_env or {})},
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                           errors="replace")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(proc.stdout)
+    TIMINGS.append({"step": Path(log_path).stem, "seconds": round(time.monotonic() - started, 1)})
     return proc.returncode, proc.stdout
+
+
+def restart_odoo(run_dir):
+    """Restart the harness Odoo with the current code; True once /web/health answers."""
+    log = run_dir / "restart.log"
+    rc, _out = run_logged(["restart", "odoo"], log)
+    if rc == 0:
+        rc, _out = run_logged(["up", "-d", "odoo"], log)
+    if rc != 0:
+        return False
+    started = time.monotonic()
+    healthy = hlib.wait_odoo_healthy()
+    TIMINGS.append({"step": "wait-healthy", "seconds": round(time.monotonic() - started, 1)})
+    return healthy
+
+
+def timing_summary(total):
+    """'43.4 s (slowest: fresh-install 19.0 s, e2e 5.6 s, odoo-tests 5.0 s)'"""
+    merged = {}
+    for t in TIMINGS:
+        merged[t["step"]] = merged.get(t["step"], 0) + t["seconds"]
+    slowest = sorted(merged.items(), key=lambda kv: -kv[1])[:3]
+    detail = ", ".join(f"{step} {seconds:.1f} s" for step, seconds in slowest if seconds >= 1)
+    return f"{total:.1f} s" + (f" (slowest: {detail})" if detail else "")
 
 
 def rel(path):
@@ -268,6 +300,19 @@ def cross_component(env, files):
     return (len(modules) > 1 or bool(shared)), sorted(modules), sorted(shared)
 
 
+def scratch_files(env, files, untracked):
+    """The untracked files among files that are not in an addon folder or in e2e/: notes, logs
+    and other scratch output next to the code. Nothing ships them until they are committed,
+    so they do not make a change cross-component."""
+    roots = [r.resolve() for r in hlib.custom_roots(env) + hlib.third_party_roots(env)]
+
+    def in_code(name):
+        path = (hlib.REPO_ROOT / name).resolve()
+        return Path(name).parts[0] == "e2e" or any(r == path or r in path.parents
+                                                   for r in roots)
+    return sorted(n for n in files if n in untracked and not in_code(n))
+
+
 def server_log_errors(since, run_dir):
     log = run_dir / "odoo-server.log"
     _rc, out = run_logged(["logs", "--no-color", "--since", since, "odoo"], log)
@@ -342,10 +387,7 @@ def layer_system(env, e2e_files, full, fresh, modules, run_dir):
     if dev:
         update_dev_db(env, modules, run_dir, result)
     step("L3 system: restarting Odoo with the new code")
-    rc, out = run_logged(["restart", "odoo"], run_dir / "restart.log")
-    if rc == 0:
-        rc, out = run_logged(["up", "-d", "--wait", "odoo"], run_dir / "restart.log")
-    if rc != 0:
+    if not restart_odoo(run_dir):
         hlib.print_redpen("L3 system", "Odoo did not come back healthy after restart",
                           "The server crashes at startup with the current code.",
                           "Read `odoo-harness compose logs odoo`, fix the first error, verify again.")
@@ -438,8 +480,12 @@ def main(argv=None):
     if subs:
         report["submodules"] = subs
     if args.feature and not full:
-        is_cross, touched, shared = cross_component(
-            env, hlib.changed_files(start or hlib.base_ref(env)))
+        files = hlib.changed_files(start or hlib.base_ref(env))
+        scratch = scratch_files(env, files, hlib.untracked_files())
+        if scratch:
+            step(f"untracked files outside the modules and e2e/ are not part of the change: "
+                 f"{', '.join(scratch[:5])}{' ...' if len(scratch) > 5 else ''}")
+        is_cross, touched, shared = cross_component(env, set(files) - set(scratch))
         report["touched_modules"] = touched
         report["shared_files"] = shared
         if is_cross:
@@ -459,24 +505,31 @@ def main(argv=None):
               (2, "runtime", lambda: layer_runtime(env, args.tags, scope, run_dir)),
               (3, "system", lambda: layer_system(env, args.e2e, full, args.fresh_install,
                                                  scope, run_dir))]
+    run_started = time.monotonic()
     try:
         for number, name, fn in layers:
             if args.only and args.only != number:
                 continue
-            report["layers"][name] = fn()
+            layer_started = time.monotonic()
+            report["layers"][name] = {**fn(),
+                                      "duration_s": round(time.monotonic() - layer_started, 1)}
         report["result"] = "pass"
     except LayerFailed as exc:
-        report["layers"][name] = exc.args[0]
+        report["layers"][name] = {**exc.args[0],
+                                  "duration_s": round(time.monotonic() - layer_started, 1)}
     finally:
+        duration = time.monotonic() - run_started
+        report["duration_s"] = round(duration, 1)
+        report["steps"] = TIMINGS
         report["finished_at"] = hlib.now_iso()
         report_path = args.report.resolve() if args.report else run_dir / "report.json"
         hlib.write_atomic(report_path, json.dumps(report, indent=2) + "\n")
         hlib.write_atomic(hlib.STATE_DIR / "last-verify.json", json.dumps(report, indent=2) + "\n")
     if report["result"] == "pass":
-        ok(f"verification passed (report: {rel(report_path)})")
+        ok(f"verification passed in {timing_summary(duration)} (report: {rel(report_path)})")
         return 0
-    print(f"✗ verification failed at layer '{name}' (report: {rel(report_path)})",
-          file=sys.stderr)
+    print(f"✗ verification failed at layer '{name}' after {timing_summary(duration)} "
+          f"(report: {rel(report_path)})", file=sys.stderr)
     return 1
 
 

@@ -146,10 +146,7 @@ def cmd_capture(args):
             verify.redpen_from_text("guide", "module update on the test DB failed", out, log)
             return 1
     verify.step("restart Odoo with the committed code")
-    rc, _ = verify.run_logged(["restart", "odoo"], run_dir / "restart.log")
-    if rc == 0:
-        rc, _ = verify.run_logged(["up", "-d", "--wait", "odoo"], run_dir / "restart.log")
-    if rc != 0:
+    if not verify.restart_odoo(run_dir):
         hlib.print_redpen("guide", "Odoo did not come back healthy after restart",
                           "The server does not start with the current code.",
                           "Run odoo-harness init --check, fix what it reports, capture again.")
