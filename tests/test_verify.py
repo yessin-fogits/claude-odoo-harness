@@ -799,3 +799,100 @@ def test_a_failed_layer_is_never_reused(hrepo):
     # L2 passed the first time and is reused; L3 failed then, so it runs
     assert "L2 runtime: unchanged" in result.stdout
     assert "e2e" in hrepo.services_run()
+
+
+# --- parallel e2e ------------------------------------------------------------------
+
+def e2e_calls(hrepo):
+    return [c for c in hrepo.calls() if "pytest" in c]
+
+
+def add_e2e_files(hrepo, count):
+    for n in range(count):
+        (hrepo.path / f"e2e/test_extra_{n}.py").write_text("def test_x(page):\n    pass\n")
+
+
+def test_full_suite_runs_in_parallel_browsers(hrepo):
+    add_e2e_files(hrepo, 5)
+    result = hrepo.verify(e2e_workers="3")
+    assert result.returncode == 0, result.stderr
+    assert "(3 browsers in parallel)" in result.stdout
+    call = e2e_calls(hrepo)[0]
+    assert call[call.index("-n") + 1] == "3" and call[call.index("--dist") + 1] == "loadfile"
+    report = json.loads((hrepo.path / ".harness/last-verify.json").read_text())
+    assert report["layers"]["system"]["workers"] == 3
+
+
+def test_one_file_or_one_worker_runs_serially(hrepo):
+    add_e2e_files(hrepo, 5)
+    assert hrepo.verify(e2e_workers="1").returncode == 0
+    assert "-n" not in e2e_calls(hrepo)[0]
+    hrepo.calls_file.unlink()
+    assert hrepo.verify("--e2e", "e2e/test_extra_0.py", e2e_workers="4").returncode == 0
+    assert "-n" not in e2e_calls(hrepo)[0]
+
+
+def test_never_more_browsers_than_test_files(hrepo, monkeypatch):
+    monkeypatch.setattr(verify.hlib, "REPO_ROOT", hrepo.path)
+    add_e2e_files(hrepo, 1)
+    files = len(list((hrepo.path / "e2e").rglob("test_*.py")))
+    assert verify.e2e_workers({"E2E_WORKERS": "8"}, ["e2e"]) == files
+    assert verify.e2e_workers({"E2E_WORKERS": "nope"}, ["e2e"]) == 1
+    assert 1 <= verify.e2e_workers({}, ["e2e"]) <= 4
+
+
+PARALLEL_FAILED = """\
+.F...
+FAILED e2e/test_extra_1.py::test_x[chromium] - AssertionError: record already confirmed
+1 failed, 4 passed in 20.00s
+"""
+
+
+def test_tests_failing_only_in_parallel_run_again_alone(hrepo):
+    add_e2e_files(hrepo, 5)
+    # first run (parallel) fails one test; the run of that test alone passes
+    result = hrepo.verify(e2e_workers="3", fake_e2e_out=PARALLEL_FAILED, fake_e2e_rc=1,
+                          fake_e2e_alone_out="1 passed in 3.00s\n")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "passed only when run alone" in result.stdout
+    calls = e2e_calls(hrepo)
+    assert len(calls) == 2 and "-n" not in calls[1]
+    assert "e2e/test_extra_1.py::test_x[chromium]" in calls[1]
+    report = json.loads((hrepo.path / ".harness/last-verify.json").read_text())
+    assert report["layers"]["system"]["passed_alone"] == ["e2e/test_extra_1.py::test_x[chromium]"]
+
+
+def test_a_test_failing_alone_too_fails_the_layer(hrepo):
+    add_e2e_files(hrepo, 5)
+    result = hrepo.verify(e2e_workers="3", fake_e2e_out=PARALLEL_FAILED, fake_e2e_rc=1,
+                          fake_e2e_alone_out=PARALLEL_FAILED.replace("4 passed", "0 passed"),
+                          fake_e2e_alone_rc=1)
+    assert result.returncode == 1
+    assert "✗ [L3 e2e] e2e/test_extra_1.py::test_x[chromium] failed" in result.stderr
+
+
+def test_slowest_e2e_tests_are_reported():
+    out = """\
+============================= slowest 10 durations =============================
+12.31s call     e2e/test_a.py::test_a[chromium]
+3.20s setup    e2e/test_a.py::test_a[chromium]
+4.00s call     e2e/test_b.py::test_b[chromium]
+5 passed in 30.00s
+"""
+    assert verify.slowest_tests(out) == {"e2e/test_a.py::test_a[chromium]": 15.5,
+                                         "e2e/test_b.py::test_b[chromium]": 4.0}
+
+
+SERIALIZATION_LOG = """\
+odoo-1  | 2026-12-02 15:08:13,063 1 ERROR harness_test odoo.sql_db: bad query: b' UPDATE "mail_presence" SET x'
+odoo-1  | ERROR: could not serialize access due to concurrent update
+"""
+
+
+def test_parallel_serialization_failures_are_not_server_errors(hrepo):
+    add_e2e_files(hrepo, 5)
+    assert hrepo.verify(e2e_workers="3", fake_server_log=SERIALIZATION_LOG).returncode == 0
+    # one browser at a time, the same lines are a real error
+    hrepo.calls_file.unlink()
+    result = hrepo.verify(e2e_workers="1", fake_server_log=SERIALIZATION_LOG)
+    assert result.returncode == 1 and "the server logged errors" in result.stderr

@@ -318,11 +318,25 @@ def scratch_files(env, files, untracked):
     return sorted(n for n in files if n in untracked and not in_code(n))
 
 
-def server_log_errors(since, run_dir):
+SERIALIZATION_RE = re.compile(r"could not serialize access due to concurrent update")
+
+
+def server_log_errors(since, run_dir, parallel=False):
+    """ERROR/CRITICAL lines and tracebacks the server logged since `since`. In a parallel run,
+    the serialization failures of concurrent requests are left out: the same user's browsers
+    update the same rows (mail_presence...) at once, and PostgreSQL refuses one of them."""
     log = run_dir / "odoo-server.log"
     _rc, out = run_logged(["logs", "--no-color", "--since", since, "odoo"], log)
-    lines = [ln for ln in out.splitlines()
-             if re.search(r" (ERROR|CRITICAL) |Traceback \(most recent call last\)", ln)]
+    raw = out.splitlines()
+    skip = set()
+    if parallel:
+        for n, line in enumerate(raw):
+            if SERIALIZATION_RE.search(line):
+                skip.add(n)
+                if n and "bad query" in raw[n - 1]:
+                    skip.add(n - 1)
+    lines = [ln for n, ln in enumerate(raw) if n not in skip
+             and re.search(r" (ERROR|CRITICAL) |Traceback \(most recent call last\)", ln)]
     return lines, log
 
 
@@ -538,6 +552,47 @@ def update_dev_db(env, modules, run_dir, result):
     hlib.save_state(state)
 
 
+DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)s (?:setup|call|teardown)\s+(\S+)$", re.M)
+
+
+def e2e_workers(env, targets):
+    """How many browsers run the e2e tests at once: E2E_WORKERS (a number, or auto: half the
+    CPUs, at most 4), never more than the test files (a file runs in one browser)."""
+    if targets == ["e2e"]:
+        files = len(list((hlib.REPO_ROOT / "e2e").rglob("test_*.py")))
+    else:
+        files = len({t.split("::")[0] for t in targets})
+    setting = str(env.get("E2E_WORKERS", "auto")).strip().lower() or "auto"
+    if setting == "auto":
+        wanted = min(4, max(1, (os.cpu_count() or 2) // 2))
+    else:
+        try:
+            wanted = max(1, int(setting))
+        except ValueError:
+            wanted = 1
+    return max(1, min(wanted, files))
+
+
+def run_e2e(env, dev, targets, artifacts, log, workers):
+    # harness_guide (engine/e2e_plugins/) gives the tests their `guide` fixture.
+    parallel = ["-n", str(workers), "--dist", "loadfile"] if workers > 1 else []
+    return run_logged(["run", "--rm", "-T", f"--env=PYTHONPATH={E2E_PLUGINS}", "e2e",
+                       "pytest", *targets, *parallel,
+                       "--base-url", "http://odoo:8069", "--output", rel(artifacts),
+                       "--tracing", "retain-on-failure", "--screenshot", "only-on-failure",
+                       "--durations=10", "--durations-min=1",
+                       "-p", "harness_guide", "-p", "no:cacheprovider", "-q"], log,
+                      hlib.dev_e2e_env(env) if dev else None)
+
+
+def slowest_tests(out):
+    """{test: seconds (setup + call + teardown)} of the slowest e2e tests, slowest first."""
+    totals = {}
+    for seconds, test in DURATION_RE.findall(out):
+        totals[test] = round(totals.get(test, 0) + float(seconds), 1)
+    return dict(sorted(totals.items(), key=lambda kv: -kv[1])[:10])
+
+
 def layer_system(env, e2e_files, full, fresh, modules, run_dir):
     targets = ["e2e"] if full else e2e_files
     missing = [f for f in targets if not (hlib.REPO_ROOT / f).exists()]
@@ -564,16 +619,34 @@ def layer_system(env, e2e_files, full, fresh, modules, run_dir):
     since = hlib.now_iso()
     artifacts = run_dir / "e2e"
     log = run_dir / "e2e.log"
-    step(f"L3 system: playwright {' '.join(targets)} on '{e2e_db}'")
-    # harness_guide (engine/e2e_plugins/) gives the tests their `guide` fixture.
-    rc, out = run_logged(["run", "--rm", "-T", f"--env=PYTHONPATH={E2E_PLUGINS}", "e2e",
-                          "pytest", *targets,
-                          "--base-url", "http://odoo:8069", "--output", rel(artifacts),
-                          "--tracing", "retain-on-failure", "--screenshot", "only-on-failure",
-                          "-p", "harness_guide", "-p", "no:cacheprovider", "-q"], log,
-                         hlib.dev_e2e_env(env) if dev else None)
+    workers = e2e_workers(env, targets)
+    step(f"L3 system: playwright {' '.join(targets)} on '{e2e_db}'"
+         + (f" ({workers} browsers in parallel)" if workers > 1 else ""))
+    rc, out = run_e2e(env, dev, targets, artifacts, log, workers)
     counts = parse_pytest(out)
-    result.update(counts, artifacts=rel(artifacts), log=rel(log))
+    result.update(counts, artifacts=rel(artifacts), log=rel(log), workers=workers,
+                  slowest_tests=slowest_tests(out))
+    failures = PYTEST_FAILED_RE.findall(out)
+    if workers > 1 and failures and counts["passed"]:
+        # Tests that share records can fail only when they run at the same time: the failed
+        # ones run again one at a time, as they did before the parallel run.
+        again = sorted({test for _kind, test, _msg in failures})
+        step(f"L3 system: {len(again)} e2e test(s) failed in parallel, run again one at a time")
+        since = hlib.now_iso()
+        log = run_dir / "e2e-alone.log"
+        rc, out = run_e2e(env, dev, again, run_dir / "e2e-alone", log, 1)
+        alone = parse_pytest(out)
+        if rc == 0 and not alone["failed"] and not alone["errors"] and alone["passed"]:
+            print(f"⚠ {', '.join(again)} passed only when run alone: they share records with "
+                  "other e2e tests (give each test its own records, or put the tests that "
+                  "share records in one file: a file runs in one browser).", flush=True)
+            result["passed_alone"] = again
+            counts = {"passed": counts["passed"] + alone["passed"], "failed": 0, "errors": 0}
+            result.update(counts, log=rel(log))
+            rc = 0
+        else:
+            result.update(alone, log=rel(log))
+            counts = alone
     if rc != 0 or counts["failed"] or counts["errors"] or not counts["passed"]:
         failures = PYTEST_FAILED_RE.findall(out)
         for _kind, test, msg in failures[:5]:
@@ -581,7 +654,7 @@ def layer_system(env, e2e_files, full, fresh, modules, run_dir):
         if not failures:
             redpen_from_text("L3 e2e", "the e2e run failed or ran no test", out, log)
         raise LayerFailed(result)
-    log_errors, server_log = server_log_errors(since, run_dir)
+    log_errors, server_log = server_log_errors(since, run_dir, parallel=workers > 1)
     result["server_log_errors"] = len(log_errors)
     if log_errors:
         print("\n".join(log_errors[:20]), file=sys.stderr)
