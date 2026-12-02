@@ -48,7 +48,7 @@ MACHINE_KEYS = ("ODOO_PORT", "DEV_DB", "DEV_DB_HOST", "DEV_DB_PORT", "DEV_DB_USE
 # team's workspace layout) that a developer whose checkout is elsewhere overrides. Any other
 # key is the project's: from the local file it is ignored, so every developer verifies with
 # the same rules.
-LOCAL_KEYS = (*MACHINE_KEYS, "ENTERPRISE_DIR")
+LOCAL_KEYS = (*MACHINE_KEYS, "ENTERPRISE_DIR", "E2E_WORKERS")
 DEFAULT_ODOO_PORT = "18069"
 # The features of each task live in tasks/<task>.json and its notes in tasks/<task>.md: a task
 # is worked on its own branch by one developer, so two branches never write the same file.
@@ -163,7 +163,7 @@ def ensure_local_env():
 def load_env():
     """The settings of read_settings(); real environment variables win."""
     values = read_settings(REPO_ROOT)[0]
-    for key in {*values, *SECRET_KEYS}:
+    for key in {*values, *SECRET_KEYS, "E2E_WORKERS"}:
         if key in os.environ:
             values[key] = os.environ[key]
     return values

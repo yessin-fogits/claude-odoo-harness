@@ -77,6 +77,9 @@ if command == "run":
             if not rc:
                 Path(args[-1]).write_bytes(b"%PDF-1.4 fake\n" + Path(args[-2]).read_bytes())
             reply("", rc)
+        if "-n" not in args and os.environ.get("FAKE_E2E_ALONE_OUT") is not None:
+            # the run, one at a time, of the tests that failed in parallel
+            reply(os.environ["FAKE_E2E_ALONE_OUT"], int(os.environ.get("FAKE_E2E_ALONE_RC", "0")))
         reply(os.environ.get("FAKE_E2E_OUT", "1 passed in 1.23s\n"),
               int(os.environ.get("FAKE_E2E_RC", "0")))
 if command == "logs":
