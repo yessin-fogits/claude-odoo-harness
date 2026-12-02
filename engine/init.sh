@@ -168,7 +168,7 @@ install_modules() {
 
 start_server() {
     step "starting Odoo"
-    if ! dc up -d --wait odoo >/dev/null 2>&1; then
+    if ! dc up -d odoo >/dev/null 2>&1 || ! python3 "$ENGINE_DIR/hlib.py" wait-odoo; then
         redpen env "Odoo container did not become healthy" \
             "The server crashed at startup or /web/health never answered." \
             "Read: odoo-harness compose logs odoo. Fix the first error, then re-run odoo-harness init."
@@ -216,6 +216,8 @@ else
     ok "database running"
 fi
 
+# The layers verify skips when their inputs are unchanged ran on the test DB as it was.
+rm -f "$REPO_ROOT/.harness/verify-cache.json"
 [ "$mode" = reset ] && reset_test_db
 
 install_modules || exit 1

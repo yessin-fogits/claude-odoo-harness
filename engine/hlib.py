@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ENGINE_DIR = Path(__file__).resolve().parent
@@ -409,6 +410,31 @@ def compose_cmd(env=None):
                    "--env-file", str(HARNESS_ENV)]
 
 
+# How long the harness Odoo may take to answer /web/health after a (re)start, and how often it
+# is asked. The container's own healthcheck runs every 10 s, so `up --wait` waited ~10 s even
+# for a server ready in 2 s.
+ODOO_START_TIMEOUT = 300
+ODOO_HEALTH_POLL = 0.5
+
+
+def wait_odoo_healthy(timeout=ODOO_START_TIMEOUT, poll=ODOO_HEALTH_POLL):
+    """True once the harness Odoo answers /web/health (asked from inside its container), False
+    when its container stopped or the timeout passed."""
+    cmd, env = compose_cmd(), compose_env()
+    deadline = time.monotonic() + timeout
+    while True:
+        probe = subprocess.run(cmd + ["exec", "-T", "odoo", "curl", "-fsS", "-o", "/dev/null",
+                                      "http://localhost:8069/web/health"],
+                               cwd=REPO_ROOT, env=env, capture_output=True)
+        if probe.returncode == 0:
+            return True
+        stopped = subprocess.run(cmd + ["ps", "-a", "-q", "--status", "exited", "odoo"],
+                                 cwd=REPO_ROOT, env=env, capture_output=True, text=True)
+        if stopped.stdout.strip() or time.monotonic() > deadline:
+            return False
+        time.sleep(poll)
+
+
 def version_tuple(version):
     """'17.0' -> (17, 0); 'saas~18.3' -> (18, 3). Unknown -> (0, 0)."""
     match = re.search(r"(\d+)\.(\d+)", str(version or ""))
@@ -531,6 +557,16 @@ def changed_files(since=None):
         found |= set(git("ls-files", "--others", "--exclude-standard", cwd=folder).splitlines())
         _no_nested_change(prefix, gitlinks, found)
         names |= {prefix + n for n in found - gitlinks if n}
+    return names
+
+
+def untracked_files():
+    """Repo-relative paths git does not track and does not ignore, inside the checked-out
+    submodules too."""
+    names = set()
+    for prefix, folder, _base, _gitlinks in diff_scopes():
+        names |= {prefix + n for n in git("ls-files", "--others", "--exclude-standard",
+                                          cwd=folder).splitlines() if n}
     return names
 
 
@@ -994,6 +1030,8 @@ if __name__ == "__main__":
     elif len(sys.argv) == 3 and sys.argv[1] == "psql":
         cmd = compose_cmd() + psql_args(load_env(), sys.argv[2])
         os.execvpe(cmd[0], cmd, compose_env())
+    elif sys.argv[1:] == ["wait-odoo"]:
+        sys.exit(0 if wait_odoo_healthy() else 1)
     elif sys.argv[1:] == ["prune-images"]:
         prune_tool_images(load_env().get("COMPOSE_PROJECT_NAME", ""))
     elif sys.argv[1:] == ["devcheck"]:

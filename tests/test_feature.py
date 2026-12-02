@@ -111,8 +111,9 @@ def test_verify_success_sets_passing_with_evidence(hrepo):
     text = notes(hrepo)
     assert "- [x] F-T1-1 User creates a demo thing (verified" in text
     assert "- [ ] F-T1-1" not in text
-    # lint, odoo tests, e2e, then the fresh-DB install
-    assert hrepo.services_run() == ["lint", "odoo", "e2e", "odoo"]
+    # lint, odoo tests, e2e, then the fresh-DB install: the template DB is built (first run),
+    # then the tested modules are installed on its copy
+    assert hrepo.services_run() == ["lint", "odoo", "e2e", "odoo", "odoo"]
     assert hrepo.feature("check").returncode == 0
 
 
