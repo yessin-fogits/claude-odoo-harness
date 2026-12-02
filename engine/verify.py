@@ -58,6 +58,7 @@ EXCERPT_LINES = 15
 ENGINE_MOUNT = "/opt/odoo-harness"
 # pytest plugins of the harness, as seen from the e2e container.
 E2E_PLUGINS = f"{ENGINE_MOUNT}/e2e_plugins"
+E2E_WARMUP = f"{ENGINE_MOUNT}/e2e_warmup"
 
 
 LAYER_LABELS = {"static": "L1 static", "runtime": "L2 runtime", "system": "L3 system"}
@@ -319,22 +320,30 @@ def scratch_files(env, files, untracked):
 
 
 SERIALIZATION_RE = re.compile(r"could not serialize access due to concurrent update")
+DOCKER_PREFIX_RE = re.compile(r"^\S+\s+\| ?")
 
 
 def server_log_errors(since, run_dir, parallel=False):
     """ERROR/CRITICAL lines and tracebacks the server logged since `since`. In a parallel run,
-    the serialization failures of concurrent requests are left out: the same user's browsers
-    update the same rows (mail_presence...) at once, and PostgreSQL refuses one of them."""
+    the records about serialization failures of concurrent requests are left out (with their
+    tracebacks): the same user's browsers write the same rows (res_users, bus and mail
+    presence) at once, PostgreSQL refuses one of them and Odoo retries or drops it."""
     log = run_dir / "odoo-server.log"
     _rc, out = run_logged(["logs", "--no-color", "--since", since, "odoo"], log)
     raw = out.splitlines()
     skip = set()
     if parallel:
+        # a record is a timestamped line and the lines after it, up to the next record
+        records, current = [], []
         for n, line in enumerate(raw):
-            if SERIALIZATION_RE.search(line):
-                skip.add(n)
-                if n and "bad query" in raw[n - 1]:
-                    skip.add(n - 1)
+            if ODOO_LOG_RE.match(DOCKER_PREFIX_RE.sub("", line)) and current:
+                records.append(current)
+                current = []
+            current.append(n)
+        records.append(current)
+        for record in records:
+            if any(SERIALIZATION_RE.search(raw[n]) for n in record):
+                skip.update(record)
     lines = [ln for n, ln in enumerate(raw) if n not in skip
              and re.search(r" (ERROR|CRITICAL) |Traceback \(most recent call last\)", ln)]
     return lines, log
@@ -585,6 +594,15 @@ def run_e2e(env, dev, targets, artifacts, log, workers):
                       hlib.dev_e2e_env(env) if dev else None)
 
 
+def warm_up(env, dev, run_dir):
+    """One browser logs in and loads the web client before the parallel run (see
+    e2e_warmup/test_harness_warmup.py). Its result does not count."""
+    run_logged(["run", "--rm", "-T", "e2e", "pytest", f"{E2E_WARMUP}/test_harness_warmup.py",
+                "--base-url", "http://odoo:8069", "-p", "no:cacheprovider", "-q",
+                f"--rootdir={E2E_WARMUP}"], run_dir / "e2e-warmup.log",
+               hlib.dev_e2e_env(env) if dev else None)
+
+
 def slowest_tests(out):
     """{test: seconds (setup + call + teardown)} of the slowest e2e tests, slowest first."""
     totals = {}
@@ -622,6 +640,8 @@ def layer_system(env, e2e_files, full, fresh, modules, run_dir):
     workers = e2e_workers(env, targets)
     step(f"L3 system: playwright {' '.join(targets)} on '{e2e_db}'"
          + (f" ({workers} browsers in parallel)" if workers > 1 else ""))
+    if workers > 1:
+        warm_up(env, dev, run_dir)
     rc, out = run_e2e(env, dev, targets, artifacts, log, workers)
     counts = parse_pytest(out)
     result.update(counts, artifacts=rel(artifacts), log=rel(log), workers=workers,

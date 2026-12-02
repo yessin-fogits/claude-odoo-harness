@@ -109,7 +109,7 @@ def test_baseline_runs_all_layers_and_full_e2e(hrepo):
     result = hrepo.verify()
     assert result.returncode == 0, result.stderr
     assert "✓ verification passed" in result.stdout
-    e2e_call = [c for c in hrepo.calls() if "e2e" in c and "pytest" in c][0]
+    e2e_call = e2e_calls(hrepo)[0]
     assert e2e_call[e2e_call.index("pytest") + 1] == "e2e"
 
 
@@ -256,7 +256,7 @@ def test_feature_runs_only_its_e2e_when_single_module(hrepo):
     (hrepo.path / "extra-addons/client/demo_mod/models/thing.py").write_text(
         (hrepo.path / "extra-addons/client/demo_mod/models/thing.py").read_text() + "\n")
     assert hrepo.feature("verify", "F-T1-1").returncode == 0
-    e2e_call = [c for c in hrepo.calls() if "pytest" in c][0]
+    e2e_call = e2e_calls(hrepo)[0]
     assert e2e_call[e2e_call.index("pytest") + 1] == "e2e/test_T1_1_thing.py"
 
 
@@ -271,7 +271,7 @@ def test_cross_module_feature_runs_full_e2e(hrepo):
     result = hrepo.feature("verify", "F-T1-1")
     assert result.returncode == 0, result.stderr
     assert "full e2e suite required" in result.stdout
-    e2e_call = [c for c in hrepo.calls() if "pytest" in c][0]
+    e2e_call = e2e_calls(hrepo)[0]
     assert e2e_call[e2e_call.index("pytest") + 1] == "e2e"
 
 
@@ -349,7 +349,7 @@ def test_untracked_scratch_files_do_not_force_the_full_e2e_suite(hrepo):
     assert result.returncode == 0, result.stderr
     assert "not part of the change: .techlead/T1/verify.log" in result.stdout
     assert "full e2e suite required" not in result.stdout
-    e2e_call = [c for c in hrepo.calls() if "pytest" in c][0]
+    e2e_call = e2e_calls(hrepo)[0]
     assert e2e_call[e2e_call.index("pytest") + 1] == "e2e/test_T1_1_thing.py"
 
 
@@ -804,7 +804,12 @@ def test_a_failed_layer_is_never_reused(hrepo):
 # --- parallel e2e ------------------------------------------------------------------
 
 def e2e_calls(hrepo):
-    return [c for c in hrepo.calls() if "pytest" in c]
+    """The e2e runs of the project's tests (the warm-up apart)."""
+    return [c for c in hrepo.calls() if "pytest" in c and not any("e2e_warmup" in a for a in c)]
+
+
+def warmup_calls(hrepo):
+    return [c for c in hrepo.calls() if "pytest" in c and any("e2e_warmup" in a for a in c)]
 
 
 def add_e2e_files(hrepo, count):
@@ -821,12 +826,15 @@ def test_full_suite_runs_in_parallel_browsers(hrepo):
     assert call[call.index("-n") + 1] == "3" and call[call.index("--dist") + 1] == "loadfile"
     report = json.loads((hrepo.path / ".harness/last-verify.json").read_text())
     assert report["layers"]["system"]["workers"] == 3
+    # one browser warms the server up first (assets, first login), before the parallel run
+    assert len(warmup_calls(hrepo)) == 1
+    assert hrepo.calls().index(warmup_calls(hrepo)[0]) < hrepo.calls().index(call)
 
 
 def test_one_file_or_one_worker_runs_serially(hrepo):
     add_e2e_files(hrepo, 5)
     assert hrepo.verify(e2e_workers="1").returncode == 0
-    assert "-n" not in e2e_calls(hrepo)[0]
+    assert "-n" not in e2e_calls(hrepo)[0] and not warmup_calls(hrepo)
     hrepo.calls_file.unlink()
     assert hrepo.verify("--e2e", "e2e/test_extra_0.py", e2e_workers="4").returncode == 0
     assert "-n" not in e2e_calls(hrepo)[0]
@@ -886,6 +894,18 @@ def test_slowest_e2e_tests_are_reported():
 SERIALIZATION_LOG = """\
 odoo-1  | 2026-12-02 15:08:13,063 1 ERROR harness_test odoo.sql_db: bad query: b' UPDATE "mail_presence" SET x'
 odoo-1  | ERROR: could not serialize access due to concurrent update
+odoo-1  |  
+odoo-1  | 2026-12-02 15:17:49,654 1 INFO harness_test odoo.service.model: SERIALIZATION_FAILURE, 4 tries left, try again in 1.9070 sec...
+odoo-1  | 2026-12-02 15:17:53,348 1 ERROR harness_test odoo.addons.bus.websocket: could not serialize access due to concurrent update
+odoo-1  | Traceback (most recent call last):
+odoo-1  |   File "/usr/lib/python3/dist-packages/odoo/sql_db.py", line 342, in execute
+odoo-1  | psycopg2.errors.SerializationFailure: could not serialize access due to concurrent update
+odoo-1  | 2026-12-02 15:17:53,400 1 INFO harness_test werkzeug: GET /web 200
+"""
+OTHER_ERROR = """\
+odoo-1  | 2026-12-02 15:17:54,000 1 ERROR harness_test odoo.http: boom
+odoo-1  | Traceback (most recent call last):
+odoo-1  | ValueError: boom
 """
 
 
@@ -896,3 +916,7 @@ def test_parallel_serialization_failures_are_not_server_errors(hrepo):
     hrepo.calls_file.unlink()
     result = hrepo.verify(e2e_workers="1", fake_server_log=SERIALIZATION_LOG)
     assert result.returncode == 1 and "the server logged errors" in result.stderr
+    # any other error still fails a parallel run
+    hrepo.calls_file.unlink()
+    result = hrepo.verify(e2e_workers="3", fake_server_log=SERIALIZATION_LOG + OTHER_ERROR)
+    assert result.returncode == 1 and "odoo.http: boom" in result.stderr
