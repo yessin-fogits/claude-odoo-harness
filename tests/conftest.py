@@ -34,7 +34,9 @@ class HarnessRepo:
         self.path = path
         self.calls_file = calls
         self.env = {**os.environ, "HARNESS_COMPOSE": f"{sys.executable} {TESTS / 'fake_compose.py'}",
-                    "FAKE_CALLS": str(calls)}
+                    "FAKE_CALLS": str(calls),
+                    # every verify runs its layers; the layer cache has its own tests
+                    "HARNESS_NO_CACHE": "1"}
 
     def run(self, *args, **fake):
         env = {**self.env, **{k.upper(): str(v) for k, v in fake.items()}}

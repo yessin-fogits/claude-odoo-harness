@@ -216,6 +216,8 @@ else
     ok "database running"
 fi
 
+# The layers verify skips when their inputs are unchanged ran on the test DB as it was.
+rm -f "$REPO_ROOT/.harness/verify-cache.json"
 [ "$mode" = reset ] && reset_test_db
 
 install_modules || exit 1

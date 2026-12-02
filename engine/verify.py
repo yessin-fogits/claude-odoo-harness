@@ -20,7 +20,9 @@ reported by `odoo-harness static --all` (debt), and fixed when a feature touches
 """
 
 import argparse
+import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -56,6 +58,9 @@ EXCERPT_LINES = 15
 ENGINE_MOUNT = "/opt/odoo-harness"
 # pytest plugins of the harness, as seen from the e2e container.
 E2E_PLUGINS = f"{ENGINE_MOUNT}/e2e_plugins"
+
+
+LAYER_LABELS = {"static": "L1 static", "runtime": "L2 runtime", "system": "L3 system"}
 
 
 class LayerFailed(Exception):
@@ -321,16 +326,180 @@ def server_log_errors(since, run_dir):
     return lines, log
 
 
+# --- fresh-DB install, from a template database ---------------------------------
+#
+# Installing the tested modules on an empty database installs their whole dependency tree
+# (sale, stock, account... with demo data) every time: minutes on a client project. The
+# harness keeps a template database with those dependencies installed, copies it (CREATE
+# DATABASE ... TEMPLATE, under a second) and installs only the tested modules on the copy.
+# The template's name holds a hash of what it was built from (TEMPLATE_KEY_PARTS), so a new
+# image, a changed dependency or another set of dependencies builds a new one.
+
+TEMPLATE_INFIX = "_tpl_"
+
+
+def fresh_db(env):
+    return env["TEST_DB"] + "_fresh"
+
+
+def addon_dirs(env):
+    """{module: dir} of every module the host can read: custom, third-party, Enterprise."""
+    roots = hlib.custom_roots(env) + hlib.third_party_roots(env)
+    enterprise = env.get("ENTERPRISE_DIR", "").strip()
+    if enterprise:
+        roots.append((hlib.REPO_ROOT / enterprise).resolve())
+    found = {}
+    for root in roots:
+        if root.is_dir():
+            for manifest in sorted(root.glob("*/__manifest__.py")):
+                found.setdefault(manifest.parent.name, manifest.parent)
+    return found
+
+
+def template_modules(env, names):
+    """The modules the tested ones depend on, directly or not, without the tested ones. Odoo
+    core modules are not on the host: they are kept as they are, Odoo installs their own
+    dependencies."""
+    dirs = addon_dirs(env)
+    found, frontier = set(), set(names)
+    while frontier:
+        deps = set()
+        for name in frontier:
+            if name in dirs:
+                deps |= set(hlib.read_manifest(dirs[name]).get("depends") or [])
+        frontier = deps - found - set(names)
+        found |= frontier
+    return sorted(found) or ["base"]
+
+
+def tree_digest(folder):
+    """sha256 of the files of a folder (paths and contents), caches left out."""
+    digest = hashlib.sha256()
+    for path in sorted(Path(folder).rglob("*")):
+        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
+            digest.update(str(path.relative_to(folder)).encode() + b"\0" + path.read_bytes())
+    return digest.hexdigest()
+
+
+def image_id(image):
+    try:
+        out = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", image],
+                             capture_output=True, text=True)
+    except OSError:
+        return image
+    return out.stdout.strip() or image
+
+
+def template_name(env, modules):
+    """<TEST_DB>_tpl_<hash of what the template is built from>."""
+    dirs = addon_dirs(env)
+    source = env.get("ODOO_SOURCE_DIR", "").strip()
+    parts = {"image": image_id(env.get("ODOO_IMAGE", "")),
+             "odoo_source": hlib.git("rev-parse", "HEAD", cwd=hlib.REPO_ROOT / source)
+             if source else "",
+             "odoo_conf": hlib.render_odoo_conf(env),
+             "modules": {m: tree_digest(dirs[m]) if m in dirs else "" for m in modules}}
+    key = hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+    return env["TEST_DB"] + TEMPLATE_INFIX + key[:12]
+
+
+def psql_ok(env, sql, run_dir, name):
+    rc, out = run_logged(hlib.psql_args(env, sql), run_dir / f"{name}.log")
+    return rc == 0, out.strip()
+
+
+FILESTORE_SCRIPTS = {
+    # a database without attachments has no filestore folder
+    "cp": '[ ! -d "$1" ] || cp -a "$1" "$2"',
+    "mv": '[ ! -d "$1" ] || mv "$1" "$2"',
+    "rm": 'rm -rf "$1"',
+}
+
+
+def filestore(action, *dbs, run_dir):
+    """cp/mv the filestore of dbs[0] to dbs[1], or rm the one of dbs[0], in the Odoo data
+    directory (the dev stack's in dev DB mode)."""
+    paths = [f"/var/lib/odoo/filestore/{db}" for db in dbs]
+    rc, _out = run_logged(["run", "--rm", "-T", "--entrypoint=sh", "odoo", "-c",
+                           FILESTORE_SCRIPTS[action], "filestore", *paths],
+                          run_dir / f"filestore-{action}.log")
+    return rc == 0
+
+
+def drop_db(env, db, run_dir):
+    psql_ok(env, f'DROP DATABASE IF EXISTS "{db}" WITH (FORCE)', run_dir, "fresh-drop")
+    filestore("rm", db, run_dir=run_dir)
+
+
+def psql_alone(env, sql, db, run_dir, name):
+    """Run sql, which needs db to have no session: PostgreSQL refuses to copy or rename a
+    database while a session is open on it, and the running Odoo opens one on every database
+    it sees. Its sessions are closed first; retried, since it may open another."""
+    for _attempt in range(3):
+        psql_ok(env, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = "
+                f"{hlib.sql_literal(db)}", run_dir, "template-sessions")
+        done, _out = psql_ok(env, sql, run_dir, name)
+        if done:
+            return True
+        time.sleep(1)
+    return False
+
+
+def copy_db(env, template, db, run_dir):
+    """CREATE DATABASE db TEMPLATE template, with its filestore."""
+    return (psql_alone(env, f'CREATE DATABASE "{db}" TEMPLATE "{template}"', template, run_dir,
+                       "template-copy")
+            and filestore("cp", template, db, run_dir=run_dir))
+
+
+def ensure_template(env, modules, run_dir):
+    """The name of a template database with modules installed, built when missing, or None
+    when it cannot be built (the full install then reports why)."""
+    name = template_name(env, modules)
+    _ok, out = psql_ok(env, f"SELECT 1 FROM pg_database WHERE datname = "
+                       f"{hlib.sql_literal(name)}", run_dir, "template-check")
+    if out == "1":
+        return name
+    building = name + "_build"
+    drop_db(env, building, run_dir)
+    step(f"L3 system: building the template DB of the fresh install ({','.join(modules)}); "
+         "the next runs reuse it")
+    rc, out = run_logged(["run", "--rm", "-T", "odoo", "odoo", "-d", building, "-i",
+                          ",".join(modules), "--stop-after-init"], run_dir / "template-build.log")
+    if rc != 0 or odoo_error_blocks(out):
+        drop_db(env, building, run_dir)
+        return None
+    # renamed only once complete, so a build that was cut short is never used
+    renamed = psql_alone(env, f'ALTER DATABASE "{building}" RENAME TO "{name}"', building,
+                         run_dir, "template-rename")
+    if not renamed or not filestore("mv", building, name, run_dir=run_dir):
+        drop_db(env, building if not renamed else name, run_dir)
+        return None
+    # the templates of older images or dependencies are not used any more
+    prefix = env["TEST_DB"] + TEMPLATE_INFIX
+    _ok, out = psql_ok(env, "SELECT string_agg(datname, ',') FROM pg_database WHERE "
+                       f"left(datname, {len(prefix)}) = {hlib.sql_literal(prefix)}",
+                       run_dir, "template-list")
+    for old in out.split(","):
+        if old.strip() and old.strip() != name:
+            drop_db(env, old.strip(), run_dir)
+    return name
+
+
 def fresh_install(env, names, run_dir):
-    db = env["TEST_DB"] + "_fresh"
+    db = fresh_db(env)
     modules = ",".join(names) or "base"
-    drop = hlib.psql_args(env, f'DROP DATABASE IF EXISTS "{db}" WITH (FORCE)')
-    run_logged(drop, run_dir / "fresh-drop.log")
+    drop_db(env, db, run_dir)
+    template = ensure_template(env, template_modules(env, names), run_dir) if names else None
+    if template and not copy_db(env, template, db, run_dir):
+        drop_db(env, db, run_dir)
+        template = None
     log = run_dir / "fresh-install.log"
-    step(f"L3 system: install {modules} on a fresh DB '{db}'")
+    step(f"L3 system: install {modules} on a fresh DB '{db}'"
+         + (" (copied from the template DB)" if template else ""))
     rc, out = run_logged(["run", "--rm", "-T", "odoo", "odoo", "-d", db, "-i", modules,
                           "--stop-after-init"], log)
-    run_logged(drop, run_dir / "fresh-drop.log")
+    drop_db(env, db, run_dir)
     blocks = odoo_error_blocks(out)
     if rc != 0 or blocks:
         for block in blocks[:5] or [out]:
@@ -429,6 +598,59 @@ def layer_system(env, e2e_files, full, fresh, modules, run_dir):
     return result
 
 
+# --- layers whose inputs did not change -------------------------------------------
+#
+# A layer that passed is not run again while nothing it reads has changed: re-verifying after
+# an edit of the e2e test alone runs only the e2e layer, and a verify with no change at all
+# (the Stop gate) is instant. Each layer's key hashes what it reads (LAYER_INPUTS); --no-cache
+# or HARNESS_NO_CACHE=1 runs every layer.
+
+CACHE_FILE = "verify-cache.json"
+CACHE_SIZE = 50
+
+
+def digest(*parts):
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def modules_digest(env, names):
+    """The code of the modules and of every dependency the host can read."""
+    dirs = addon_dirs(env)
+    names = sorted(set(names) | set(template_modules(env, names)))
+    return {n: tree_digest(dirs[n]) for n in names if n in dirs}
+
+
+def common_inputs(env):
+    """What every layer depends on: the engine, the settings, the Odoo image."""
+    return [tree_digest(hlib.ENGINE_DIR), hlib.render_odoo_conf(env),
+            image_id(env.get("ODOO_IMAGE", "")), env.get("ODOO_VERSION", "")]
+
+
+def layer_keys(env, args, changed, scope, since, full):
+    common = common_inputs(env)
+    rcfiles = {f: (hlib.REPO_ROOT / f).read_text() for f in PYLINT_RCFILES
+               if (hlib.REPO_ROOT / f).is_file()}
+    static = digest("static", common, modules_digest(env, changed) if changed else {},
+                    rcfiles, hlib.git("rev-parse", since) if since else "")
+    runtime = digest("runtime", common, sorted(args.tags), modules_digest(env, scope))
+    e2e = hlib.REPO_ROOT / "e2e"
+    system = digest("system", runtime, sorted(args.e2e), full, args.fresh_install,
+                    tree_digest(e2e) if e2e.is_dir() else "", hlib.dev_mode(env))
+    return {"static": static, "runtime": runtime, "system": system}
+
+
+def load_cache():
+    try:
+        return json.loads((hlib.STATE_DIR / CACHE_FILE).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_cache(cache):
+    keep = dict(list(cache.items())[-CACHE_SIZE:])
+    hlib.write_atomic(hlib.STATE_DIR / CACHE_FILE, json.dumps(keep, indent=2) + "\n")
+
+
 # --- main -------------------------------------------------------------------
 
 def parse_args(argv):
@@ -442,6 +664,8 @@ def parse_args(argv):
     p.add_argument("--fresh-install", action="store_true",
                    help="also install the modules on a fresh DB (L3)")
     p.add_argument("--report", type=Path, help="where to write the JSON report")
+    p.add_argument("--no-cache", action="store_true",
+                   help="run every layer, even one that passed with the same inputs")
     return p.parse_args(argv)
 
 
@@ -506,13 +730,27 @@ def main(argv=None):
               (3, "system", lambda: layer_system(env, args.e2e, full, args.fresh_install,
                                                  scope, run_dir))]
     run_started = time.monotonic()
+    use_cache = not (args.no_cache or os.environ.get("HARNESS_NO_CACHE"))
+    keys = layer_keys(env, args, changed, scope, since, full)
     try:
         for number, name, fn in layers:
             if args.only and args.only != number:
                 continue
             layer_started = time.monotonic()
+            cached = load_cache().get(keys[name]) if use_cache else None
+            if cached:
+                ok(f"{LAYER_LABELS[name]}: unchanged since the run that passed at "
+                   f"{cached['passed_at']}, not run again (--no-cache to run it)")
+                report["layers"][name] = {**cached["result"], "cached_from": cached["run_dir"],
+                                          "duration_s": 0.0}
+                continue
             report["layers"][name] = {**fn(),
                                       "duration_s": round(time.monotonic() - layer_started, 1)}
+            if report["layers"][name].get("status") == "pass":
+                cache = load_cache()
+                cache[keys[name]] = {"result": report["layers"][name], "run_dir": rel(run_dir),
+                                     "passed_at": hlib.now_iso()}
+                save_cache(cache)
         report["result"] = "pass"
     except LayerFailed as exc:
         report["layers"][name] = {**exc.args[0],
