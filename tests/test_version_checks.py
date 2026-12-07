@@ -143,3 +143,65 @@ def test_model_with_access_is_clean(hrepo):
     out = check(hrepo, "extra-addons/client/demo_mod/models/thing.py",
                 (hrepo.path / "extra-addons/client/demo_mod/models/thing.py").read_text(), ODOO_VERSION)
     assert "[model-access]" not in out
+
+
+MIXIN_EXTENSION = '''from odoo import fields, models
+
+
+class MrpProduction(models.Model):
+    _name = "mrp.production"
+    _inherit = ["hr.mixin", "mrp.production"]
+
+
+class PosConfig(models.Model):
+    _name = 'pos.config'
+    _inherit = (
+        'hr.mixin',
+        'pos.config',
+    )
+
+    note = fields.Char()
+'''
+
+
+@pytest.mark.parametrize("version", ["17.0", "19.0", "20.0"])
+def test_name_in_inherit_list_is_an_extension(hrepo, version):
+    # Odoo's own way to add a mixin to an existing model (pos_hr, mrp_workorder): no access line
+    out = check(hrepo, "extra-addons/client/demo_mod/models/mixed.py", MIXIN_EXTENSION, version)
+    assert "[model-access]" not in out
+    assert "[model-name-explicit]" not in out
+
+
+def test_new_model_with_inherit_list_is_flagged(hrepo):
+    text = ('from odoo import models\n\n\nclass Gadget(models.Model):\n'
+            '    _name = "demo.gadget"\n    _inherit = ["mail.thread", "mail.activity.mixin"]\n')
+    out = check(hrepo, "extra-addons/client/demo_mod/models/gadget.py", text, ODOO_VERSION)
+    assert "[model-access] model 'demo.gadget' has no access rights" in out
+
+
+INHERIT_LIST_NO_NAME = '''from odoo import models
+
+
+class MrpProduction(models.Model):
+    _inherit = [{parents}]
+'''
+
+
+@pytest.mark.parametrize("parents,version,flagged", [
+    ('"hr.mixin", "mrp.production"', "17.0", True),   # named "MrpProduction" up to 18.0
+    ('"hr.mixin", "mrp.production"', "19.0", True),
+    ('"mrp.production"', "18.0", False),               # up to 18.0: named after the only parent
+    ('"mrp.production"', "19.0", True),                # from 19.0: named after the class
+])
+def test_inherit_list_without_name(hrepo, parents, version, flagged):
+    out = check(hrepo, "extra-addons/client/demo_mod/models/mrp.py",
+                INHERIT_LIST_NO_NAME.format(parents=parents), version)
+    assert ("[model-name-explicit]" in out) is flagged
+    if flagged:
+        assert "Add _name = '<the model being extended>'" in out
+
+
+def test_inherit_string_without_name_is_clean(hrepo):
+    text = 'from odoo import models\n\n\nclass P(models.Model):\n    _inherit = "res.partner"\n'
+    out = check(hrepo, "extra-addons/client/demo_mod/models/p.py", text, "19.0")
+    assert "[model-name-explicit]" not in out
