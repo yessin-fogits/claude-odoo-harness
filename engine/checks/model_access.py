@@ -20,6 +20,18 @@ MODEL_RE = re.compile(
     re.M)
 NAME_RE = re.compile(r"^\s+_name\s*=\s*['\"]([\w.]+)['\"]", re.M)
 INHERIT_RE = re.compile(r"^\s+_inherit\s*=\s*['\"]([\w.]+)['\"]", re.M)
+# _inherit as a list or a tuple, on one line or several
+INHERIT_LIST_RE = re.compile(r"^\s+_inherit\s*=\s*[\[(]([^\])]*)[\])]", re.M)
+QUOTED_RE = re.compile(r"['\"]([\w.]+)['\"]")
+
+
+def inherited(body):
+    """The model names in the class's _inherit, written as a string, a list or a tuple."""
+    single = INHERIT_RE.search(body)
+    if single:
+        return [single.group(1)]
+    many = INHERIT_LIST_RE.search(body)
+    return QUOTED_RE.findall(many.group(1)) if many else []
 
 
 def module_root(path):
@@ -69,9 +81,10 @@ def detect(files):
             name = NAME_RE.search(match.group("body"))
             if not name:
                 continue  # extension of an existing model (_inherit only)
-            inherit = INHERIT_RE.search(match.group("body"))
-            if inherit and inherit.group(1) == name.group(1):
-                continue  # _name == _inherit: still an extension
+            if name.group(1) in inherited(match.group("body")):
+                # _name == _inherit, or _name among the inherited models (a mixin added to an
+                # existing model, as Odoo writes it): still an extension
+                continue
             if module not in cache:
                 cache[module] = (declared_access(module, ir_access), defines_access_in_xml(module))
             covered, in_xml = cache[module]
