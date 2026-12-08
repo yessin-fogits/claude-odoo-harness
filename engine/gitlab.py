@@ -363,7 +363,7 @@ def unverified(subs, features):
 
 def description(task, features, shipped=()):
     rows = ["| Feature | Behavior | Verified | Tests |", "|---|---|---|---|"]
-    modules = set()
+    modules, dbs = set(), set()
     for feat in features:
         record = {}
         try:
@@ -373,15 +373,21 @@ def description(task, features, shipped=()):
         report = record.get("report", {})
         layers = report.get("layers", {})
         modules |= set(report.get("tested_modules", []))
+        # reports before engine 3.7 ran the Odoo tests on the test DB in every mode
+        dbs |= {layers["runtime"].get("db", "TEST_DB")} if "runtime" in layers else set()
+        dbs |= {layers["system"].get("e2e_db")} if "system" in layers else set()
         tests = (f"{layers.get('runtime', {}).get('tests', 0)} Odoo, "
                  f"{layers.get('system', {}).get('passed', 0)} e2e")
         rows.append(f"| {feat['id']} | {feat['behavior']} | "
                     f"{feat['evidence'].get('verified_at', '')[:10]} | {tests} |")
-    e2e_on = ("the developer's dev database (neutralized client copy)"
-              if hlib.dev_mode(hlib.load_env()) else "a fresh test database")
+    # what the evidence says, not the settings of the machine opening the merge request
+    dev_db = "the developer's dev database (neutralized client copy)"
+    tested_on = (dev_db if dbs == {"DEV_DB"} else
+                 f"{dev_db} or a test database with demo data (each feature's evidence says "
+                 "which)" if "DEV_DB" in dbs else "a test database with demo data")
     lines = [f"Odoo task **{task}**: every feature below passed `odoo-harness feature verify` "
-             f"(static checks and pylint-odoo, Odoo tests on a test database with demo data, "
-             f"Playwright e2e on {e2e_on}).", "", *rows, ""]
+             f"(static checks and pylint-odoo, Odoo tests and Playwright e2e on {tested_on}).",
+             "", *rows, ""]
     if modules:
         lines.append(f"Modules tested: {', '.join(sorted(modules))}.")
     lines.append("Evidence: `harness/evidence/<feature>.json` in this branch.")

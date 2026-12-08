@@ -227,8 +227,6 @@ def test_guard_pushes(hrepo, command, ok):
     "echo '{}' > tasks/T1.json",
     "sed -i 's/in_progress/passing/' tasks/T1.json",
     "cp /tmp/x.json tasks/T1.json",
-    "dropdb -U odoo production",
-    "docker compose exec db psql -c 'DROP DATABASE client_prod'",
     "docker compose down -v",
     "docker volume rm client_db-data",
     "git commit --no-verify -m wip",
@@ -250,6 +248,9 @@ def test_guard_denies_dangerous_bash(hrepo, command):
     "git diff harness/evidence/F-T1-1.json",
     "harness/init.sh --reset",
     "dropdb -U odoo harness_test",
+    # without a dev DB, every database is Claude's to drop, like a developer's
+    "dropdb -U odoo t11011_odoo_0305",
+    "docker compose exec db psql -c 'DROP DATABASE client_prod'",
     "docker compose run --rm odoo odoo -d harness_test -u demo_mod --stop-after-init",
     "docker compose run --rm odoo odoo -d client_prod -u all --stop-after-init",
     'docker exec psql_client-19 psql -U odoo -d postgres -Atc "select datname from pg_database"',
@@ -261,6 +262,7 @@ def test_guard_allows_safe_bash(hrepo, command):
 
 
 def test_guard_ignores_dropdb_inside_an_argument(hrepo):
+    (hrepo.path / "harness/dev.local.env").write_text("DEV_DB=client_prod\n")
     assert pre(hrepo, "Bash", command="grep -n 'psql\\|dropdb' hooks/x.py engine/y.py") is None
     assert denied(pre(hrepo, "Bash", command="/usr/bin/dropdb -U odoo client_prod"))
 
@@ -269,8 +271,24 @@ def test_guard_ignores_dropdb_inside_an_argument(hrepo):
     ("docker compose run --rm odoo odoo -d client_dev -u demo_mod --stop-after-init", True),
     ("docker compose run --rm odoo odoo -d client_prod -u demo_mod --stop-after-init", True),
     ("dropdb -U odoo client_dev", False),
+    ("dropdb client_dev -U odoo", False),
+    ("dropdb --host=pg -p 5432 client_dev", False),
     ("psql -c 'DROP DATABASE client_dev'", False),
+    ("psql -c 'DROP DATABASE IF EXISTS \"client_dev\" WITH (FORCE)'", False),
+    # PostgreSQL folds an unquoted name to lower case
+    ("psql -c 'DROP DATABASE Client_Dev'", False),
+    # a target the guard cannot read could be the dev DB
+    ("dropdb $DB", False),
+    ("psql -c \"DROP DATABASE $DB\"", False),
+    ("dropdb -U odoo", False),
+    ("dropdb client_*", False),
+    ("psql -c 'DROP DATABASE :dbname'", False),
+    ("psql -c 'DROP DATABASE client_dev--old'", False),
+    ("psql -c 'DROP DATABASE /* x */ client_dev'", False),
     ("dropdb -U odoo harness_test", True),
+    ("dropdb -U odoo t11011_odoo_0305", True),
+    ("psql -c 'DROP DATABASE stca_t10986_e2e'", True),
+    ("docker volume rm client_db-data", False),
 ])
 def test_guard_dev_db_is_updated_never_dropped(hrepo, command, ok):
     # the dev DB is this developer's: the guard reads it from the local file
@@ -282,7 +300,7 @@ def test_guard_dev_db_is_updated_never_dropped(hrepo, command, ok):
     ("odoo -d stca-sta-22092026-dup -u demo_mod --stop-after-init", True),
     ("odoo -d 'stca-sta-22092026-dup' -u demo_mod --stop-after-init", True),
     ("dropdb stca-sta-22092026-dup", False),
-    ("dropdb stca-sta-22092026-dup.old", False),
+    ("dropdb stca-sta-22092026-dup.old", True),
     ("dropdb harness_test", True),
 ])
 def test_guard_reads_any_database_name_whole(hrepo, command, ok):
@@ -487,3 +505,27 @@ def test_guard_denies_edits_of_the_engine(hrepo, target):
 def test_guard_denies_edits_through_the_stable_path(hrepo):
     home = Path(os.environ["ODOO_HARNESS_HOME"])
     assert denied(pre(hrepo, "Write", file_path=str(home / "current" / "engine" / "hlib.py")))
+
+
+def test_guard_reads_the_dev_db_the_engine_uses(hrepo, monkeypatch):
+    # an environment variable wins over the files, for the guard as for the engine
+    (hrepo.path / "harness/dev.local.env").write_text("DEV_DB=client_dev\n")
+    monkeypatch.setitem(hrepo.env, "DEV_DB", "ci_dev")
+    assert denied(pre(hrepo, "Bash", command="dropdb ci_dev"))
+    assert pre(hrepo, "Bash", command="dropdb client_dev") is None
+
+
+@pytest.mark.parametrize("command,ok", [
+    ("psql -c 'DROP DATABASE \"Client Copy\"'", False),
+    ("psql -c \"DROP DATABASE IF EXISTS \\\"Client Copy\\\" WITH (FORCE)\"", False),
+    ("psql -c 'DROP DATABASE \"Client\"'", True),
+    ("dropdb 'Client Copy'", False),
+])
+def test_guard_reads_a_quoted_dev_db_name_whole(hrepo, command, ok):
+    (hrepo.path / "harness/dev.local.env").write_text("DEV_DB=Client Copy\n")
+    assert (pre(hrepo, "Bash", command=command) is None) is ok, command
+
+
+def test_guard_reads_a_dev_db_set_only_in_the_environment(hrepo, monkeypatch):
+    monkeypatch.setitem(hrepo.env, "DEV_DB", "ci_dev")
+    assert denied(pre(hrepo, "Bash", command="dropdb ci_dev"))

@@ -166,7 +166,6 @@ def test_dev_mode_capture_replays_on_the_dev_db(done, tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     updates = [c for c in done.calls()[before:] if "odoo" in c and "-u" in c]
     assert [c[c.index("-d") + 1] for c in updates] == ["client_dev"]
-    assert "--config=/etc/odoo/odoo-nodemo.conf" in updates[0]
     replays = [json.loads(line) for line in e2e_env.read_text().splitlines()]
     assert len(replays) == 2 and all(r["HARNESS_E2E_DB"] == "client_dev" for r in replays)
 

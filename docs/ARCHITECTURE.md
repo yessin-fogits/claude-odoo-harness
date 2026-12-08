@@ -243,7 +243,7 @@ pointer (a gitlink), so the harness looks inside it:
   - no full harness in the shared project.
 
 ## Initialization (4 steps, done by `/odoo-harness:init` and re-checked each session)
-1. **Executable environment**: `odoo-harness init` (the engine's compose stack). Odoo starts, the test DB is created and the custom modules install cleanly. In dev DB mode (`DEV_DB`) the harness has no PostgreSQL of its own: the test DB lives on the dev stack's server, and the e2e layer runs on the dev DB after checking it is neutralized and updating it with `-u` (never dropped or reset).
+1. **Executable environment**: `odoo-harness init` (the engine's compose stack). Odoo starts, the test DB is created and the custom modules install cleanly. In dev DB mode (`DEV_DB`) the harness has no PostgreSQL and no test DB of its own: it works on the dev DB, on the dev stack's server, after checking it is neutralized. The Odoo tests and the e2e tests run there; the modules changed on the branch that it lacks are installed, the others updated with `-u`, without demo data (never dropped or reset).
 2. **Verifiable test frame**: `verify.sh` runs pylint-odoo, the `odoo-bin --test-enable` unit and integration tests, and the Playwright e2e tests. A sample passing test exists at each level.
 3. **Bootstrap contract**: `BOOTSTRAP.md` defines what "ready" means:
    - the start, verify and reset commands;
@@ -301,8 +301,7 @@ pointer (a gitlink), so the harness looks inside it:
 2. **Runtime behavior**: `odoo-bin -d <testdb> -i/-u <modules> --test-enable --test-tags <tags> --stop-after-init`. The log is parsed: any ERROR or traceback fails the layer.
 3. **System confirmation**:
    - Playwright e2e against a freshly upgraded instance;
-   - a clean server log during the run;
-   - the module upgrade succeeds on a fresh DB.
+   - a clean server log during the run.
 
 ### Red-pen messages
 Every failure is printed as:
@@ -328,7 +327,7 @@ When a code review finds a new type of agent mistake:
 - **PreToolUse**:
   - Protects `tasks/*.json` and `harness/evidence/`.
   - Blocks edits to Odoo core and enterprise paths.
-  - Blocks `dropdb` / `DROP DATABASE` on any DB but the test DB.
+  - Blocks `dropdb` / `DROP DATABASE` of the dev DB (`DEV_DB`), or of a name it cannot read when a dev DB is set, and deleting docker volumes. Any other database is the agent's to drop.
 - **PostToolUse** (on Edit and Write of `.py` and `.xml` files): runs fast layer 1 checks on the changed file and returns red-pen feedback.
 - **Stop** (the automatic session end):
   - Rewrites `.harness/current-state.md` (last commit, test and lint status).
@@ -378,7 +377,7 @@ docs/, README.md, README.fr.md
 4. **Odoo 20 skill**: the extractor and references, then adapted to the `19.0`, `18.0` and `17.0` branches.
 5. **Review → check loop**: the `add-harness-check` skill, the reviewer subagent, and CI across the branches.
 6. **Autonomous loops** (course lectures 13–14): `odoo-harness loop`, a maker-checker graph with bounded attempts and budgets.
-7. **Full-project mode** (fogits projects): detection of the project layout, the project's own image and a separate test database, verify scope = changed modules + dependents, older findings as debt, Odoo tasks with `T<code>` branches and merge requests, discovery (`ARCHITECTURE.md`, open tasks through the Odoo MCP connector).
+7. **Full-project mode** (fogits projects): detection of the project layout, the project's own image and a separate test database, verify scope = the changed modules and the feature's own tests, older findings as debt, Odoo tasks with `T<code>` branches and merge requests, discovery (`ARCHITECTURE.md`, open tasks through the Odoo MCP connector).
 8. **Install once per machine**: one `odoo-harness` plugin for every Odoo version, the engine out of the repositories (the `odoo-harness` command), the version as data, CI per version, migration of the vendored projects.
 
 ## Verification of the harness project itself

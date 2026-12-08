@@ -3,14 +3,17 @@
 
   L1 static   static_checks.py + pylint-odoo (lint container, the project's rcfile)
               on the custom modules changed on this branch
-  L2 runtime  Odoo tests on the test DB: the changed modules, third-party (OCA)
-              ones included, and every custom module that depends on them
-              (odoo -u ... --test-tags); the baseline (no feature) updates and tests
+  L2 runtime  a feature: the modules it changes, third-party (OCA) ones included, are
+              loaded (odoo -i/-u; Odoo updates the installed modules depending on them)
+              and only the Odoo tests the feature declares run (--test-tags); without
+              any, its e2e test verifies it. The baseline (no feature) updates and tests
               every custom module and the changed third-party ones
-  L3 system   Playwright e2e against the restarted server, clean server log,
-              optional install of the changed modules on a fresh DB. In dev DB mode
-              (DEV_DB) the e2e tests run on the dev DB, updated with -u first, after a
-              check that it is reachable and neutralized
+  L3 system   Playwright e2e against the restarted server, clean server log
+
+Both run on the test DB (demo data), or in dev DB mode (DEV_DB) on the developer's
+database, like the developer would: after a check that it is reachable and neutralized,
+the modules changed on the branch that it does not have yet are installed, the others
+updated, without demo data.
 
 Layers run in order and stop at the first failure. Without --e2e the whole e2e
 suite runs. With --feature, the whole suite also runs when the feature's changes
@@ -52,7 +55,8 @@ ODOO_SUMMARY_RE = re.compile(r"odoo\.tests\.result: |Module \w+: \d+ failures?, 
 PYTEST_COUNT_RE = re.compile(r"(\d+) (passed|failed|errors?)\b")
 PYTEST_FAILED_RE = re.compile(r"^(FAILED|ERROR) (\S+)(?: - (.*))?$", re.M)
 DOC_SUFFIXES = {".md", ".rst", ".txt"}
-TAG_MODULE_RE = re.compile(r"(?:^|[,\s])[-+]?/(\w+)")
+# one --test-tags selector: [-|+][tag][/module][:class][.method]
+TAG_SPEC_RE = re.compile(r"\s*(?P<sign>[-+]?)\w*(?:/(?P<module>\w+))?")
 EXCERPT_LINES = 15
 # The engine is mounted read-only in the lint and e2e containers (repository in /work).
 ENGINE_MOUNT = "/opt/odoo-harness"
@@ -102,7 +106,7 @@ def restart_odoo(run_dir):
 
 
 def timing_summary(total):
-    """'43.4 s (slowest: fresh-install 19.0 s, e2e 5.6 s, odoo-tests 5.0 s)'"""
+    """'43.4 s (slowest: odoo-tests 19.0 s, e2e 5.6 s, wait-healthy 2.0 s)'"""
     merged = {}
     for t in TIMINGS:
         merged[t["step"]] = merged.get(t["step"], 0) + t["seconds"]
@@ -235,22 +239,151 @@ def parse_odoo_tests(log_text):
     return tuple(totals)
 
 
-def layer_runtime(env, tags, modules, run_dir):
-    """Update `modules` and run the feature's tags plus every test of those modules."""
-    modules = sorted(set(modules) | {m for tag in tags for m in TAG_MODULE_RE.findall(tag)})
+# --- loading the modules on the harness database ----------------------------------
+
+# Set once this run installed/updated the modules (L2): L3 does not do it again on the dev DB.
+MODULES_LOADED = []
+DEMO_DATA_HINT = ("The tests run on the dev DB: the client's data, without demo data. A test that "
+                  "uses demo records (env.ref('base.res_partner_1'), 'product.product_product_4'"
+                  "...) or assumes an empty database fails there: make it create the records it "
+                  "needs, or use the dev DB's own.")
+
+
+def check_dev_db(env, result):
+    pen = hlib.dev_db_check(env)
+    if pen:
+        print(pen, file=sys.stderr)
+        raise LayerFailed(result)
+    dev_db = env["DEV_DB"].strip()
+    branch, last = hlib.current_branch(), hlib.load_state().get("dev_db_branch")
+    if last and branch and last != branch:
+        print(f"⚠ the dev DB '{dev_db}' was last updated from branch {last}, this is {branch}: "
+              "its schema and data may hold that branch's changes. If a test fails on data it "
+              "did not create, restore the dev DB.", flush=True)
+
+
+def installed_modules(env, names, result):
+    """The modules among names installed on the harness database. Refuses a database with a
+    module marked for removal: Odoo would uninstall it during the update."""
+    db = hlib.harness_db(env)
+    listed = ", ".join(hlib.sql_literal(n) for n in sorted(names)) or "NULL"
+    rc, out = hlib.psql(env, "SELECT name || '|' || state FROM ir_module_module WHERE "
+                             f"(state = 'installed' AND name IN ({listed})) "
+                             "OR state = 'to remove'", db=db)
+    if rc != 0:
+        hlib.print_redpen("modules", f"cannot read the installed modules of '{db}'",
+                          f"psql said: {out[-300:]}",
+                          "Run odoo-harness init --check and fix what it reports.")
+        raise LayerFailed(result)
+    rows = [line.split("|", 1) for line in out.splitlines() if "|" in line]
+    removing = sorted(name for name, state in rows if state == "to remove")
+    if removing:
+        hlib.print_redpen("modules", f"'{db}' has modules marked for removal: "
+                          f"{', '.join(removing)}",
+                          "Odoo uninstalls them, with their data, during the next update of any "
+                          "module.",
+                          "Uninstall them on purpose (Apps menu) or cancel the removal "
+                          "(Apps > Cancel Uninstall), then verify again.")
+        raise LayerFailed(result)
+    return {name for name, state in rows if state == "installed"}
+
+
+def tagged_modules(tags):
+    """The modules the --test-tags specs select (`/m`, `post_install/m:Class`); a module only
+    excluded (`-/m`) is not one."""
+    found = set()
+    for spec in (part for tag in tags for part in tag.split(",")):
+        match = TAG_SPEC_RE.match(spec)
+        if match and match["module"] and match["sign"] != "-":
+            found.add(match["module"])
+    return found
+
+
+def module_actions(env, changed, modules, result):
+    """(-i/-u arguments, the modules they load) on the harness database: the modules changed on
+    the branch that it does not have yet are installed, the installed ones updated. On the dev
+    DB a module neither changed nor installed (a dependent the client does not use) is left out,
+    after a check of the dev DB (reachable, neutralized); the disposable test DB gets every
+    module it lacks (one pulled from the base branch since init)."""
+    dev = hlib.dev_mode(env)
+    if dev:
+        check_dev_db(env, result)
+    installed = installed_modules(env, set(changed) | set(modules), result)
+    install = sorted((set(changed) if dev else set(changed) | set(modules)) - installed)
+    update = sorted((set(changed) | set(modules)) & installed)
+    left = sorted(set(modules) - set(install) - set(update))
+    if left:
+        step(f"not installed on '{hlib.harness_db(env)}', so not tested: {', '.join(left)}")
+    args = (["-i", ",".join(install)] if install else []) + \
+        (["-u", ",".join(update)] if update else [])
+    return args, sorted(install + update)
+
+
+def modules_loaded(env):
+    if hlib.dev_mode(env):
+        state = hlib.load_state()
+        state["dev_db_branch"] = hlib.current_branch()
+        hlib.save_state(state)
+    MODULES_LOADED.append(True)
+
+
+def update_modules(env, changed, modules, run_dir, result, layer="L3 system"):
+    """Install/update the modules on the harness database without running tests: L3 on the
+    dev DB when L2 did not do it in this run (cached, --only 3), and the user guide's capture."""
+    args, loaded = module_actions(env, changed, modules, result)
+    if not loaded:
+        return
+    db = hlib.harness_db(env)
+    log = run_dir / "odoo-update.log"
+    step(f"{layer}: odoo {' '.join(args)} on '{db}'")
+    rc, out = run_logged(["run", "--rm", "-T", "odoo", "odoo", "-d", db, *args,
+                          "--stop-after-init"], log)
+    blocks = odoo_error_blocks(out)
+    if rc != 0 or blocks:
+        for block in blocks[:5] or [out]:
+            redpen_from_text(layer, f"module update on '{db}' failed", block, log)
+        raise LayerFailed(result)
+    modules_loaded(env)
+
+
+# --- L2 runtime layer -------------------------------------------------------
+
+def layer_runtime(env, tags, modules, changed, run_dir, own_tests_only=False):
+    """Load `modules` (install the changed ones the database does not have, update the others)
+    and run their tests. own_tests_only (a feature): only the Odoo tests the feature declares
+    (`tags`); without any, the modules are only loaded and the feature's e2e test verifies it."""
+    tagged = tagged_modules(tags)
+    modules = sorted(set(modules) | tagged)
+    dev = hlib.dev_mode(env)
+    # the report becomes committed evidence: the setting's name, not this developer's database
+    result = {"status": "fail", "db": "DEV_DB" if dev else "TEST_DB"}
+    args = []
+    if modules:
+        args, modules = module_actions(env, changed, modules, result)
+    missing = sorted(tagged - set(modules))
+    if missing:
+        hlib.print_redpen("L2 runtime", f"the feature's tests are in {', '.join(missing)}, not "
+                          f"installed on '{hlib.harness_db(env)}'",
+                          "A feature whose own Odoo tests do not run is not verified.",
+                          "Install the module there, or fix the unit/integration entries of the "
+                          "feature to point at the modules it changes.")
+        raise LayerFailed(result)
     if not modules:
-        ok("L2 runtime: no custom module yet, skipped")
-        return {"status": "skipped"}
-    spec = ",".join(dict.fromkeys([*tags, *(f"/{m}" for m in modules)]))
+        ok("L2 runtime: no custom module to test, skipped")
+        return {**result, "status": "skipped", "modules": []}
+    db = hlib.harness_db(env)
+    spec = ",".join(dict.fromkeys([*tags, *([] if own_tests_only else
+                                            [f"/{m}" for m in modules])]))
+    test_args = ["--test-tags", spec] if spec else []
     log = run_dir / "odoo-tests.log"
-    step(f"L2 runtime: odoo -u {','.join(modules)} --test-tags {spec}")
-    rc, out = run_logged(["run", "--rm", "-T", "odoo", "odoo", "-d", env["TEST_DB"],
-                          "-u", ",".join(modules), "--test-tags", spec, "--stop-after-init"], log)
+    step(f"L2 runtime: odoo {' '.join(args + test_args)} on '{db}'")
+    rc, out = run_logged(["run", "--rm", "-T", "odoo", "odoo", "-d", db, *args, *test_args,
+                          "--stop-after-init"], log)
     counts = parse_odoo_tests(out)
     tests, failed, errs = counts or (0, 0, 0)
     blocks = odoo_error_blocks(out)
-    result = {"status": "pass", "test_tags": spec, "tests": tests, "failed": failed,
-              "errors": errs, "log_errors": len(blocks), "log": rel(log)}
+    result.update(status="pass", test_tags=spec, tests=tests, failed=failed, errors=errs,
+                  log_errors=len(blocks), log=rel(log), modules=modules)
     if rc != 0 or failed or errs or blocks:
         result["status"] = "fail"
         # Summary records logged at ERROR level repeat the failures above them.
@@ -258,9 +391,16 @@ def layer_runtime(env, tags, modules, run_dir):
         for block in blocks[:5] or [out]:
             redpen_from_text("L2 runtime", f"Odoo tests failed ({failed} failed, {errs} errors "
                              f"of {tests})", block, log)
+        if dev:
+            print(f"NOTE: {DEMO_DATA_HINT}", file=sys.stderr)
         raise LayerFailed(result)
+    modules_loaded(env)
+    if not spec:
+        ok(f"L2 runtime: {len(modules)} module(s) loaded; the feature declares no Odoo test, "
+           "its e2e test verifies it")
+        return result
     if tests == 0 and not tags:
-        ok(f"L2 runtime: {len(modules)} module(s) updated, no Odoo test exists yet in them")
+        ok(f"L2 runtime: {len(modules)} module(s) loaded, no Odoo test exists yet in them")
         return result
     if tests == 0:
         result["status"] = "fail"
@@ -326,21 +466,7 @@ def server_log_errors(since, run_dir):
     return lines, log
 
 
-# --- fresh-DB install, from a template database ---------------------------------
-#
-# Installing the tested modules on an empty database installs their whole dependency tree
-# (sale, stock, account... with demo data) every time: minutes on a client project. The
-# harness keeps a template database with those dependencies installed, copies it (CREATE
-# DATABASE ... TEMPLATE, under a second) and installs only the tested modules on the copy.
-# The template's name holds a hash of what it was built from (TEMPLATE_KEY_PARTS), so a new
-# image, a changed dependency or another set of dependencies builds a new one.
-
-TEMPLATE_INFIX = "_tpl_"
-
-
-def fresh_db(env):
-    return env["TEST_DB"] + "_fresh"
-
+# --- modules and their dependencies --------------------------------------------
 
 def addon_dirs(env):
     """{module: dir} of every module the host can read: custom, third-party, Enterprise."""
@@ -356,7 +482,7 @@ def addon_dirs(env):
     return found
 
 
-def template_modules(env, names):
+def dependencies(env, names):
     """The modules the tested ones depend on, directly or not, without the tested ones. Odoo
     core modules are not on the host: they are kept as they are, Odoo installs their own
     dependencies."""
@@ -390,159 +516,11 @@ def image_id(image):
     return out.stdout.strip() or image
 
 
-def template_name(env, modules):
-    """<TEST_DB>_tpl_<hash of what the template is built from>."""
-    dirs = addon_dirs(env)
-    source = env.get("ODOO_SOURCE_DIR", "").strip()
-    parts = {"image": image_id(env.get("ODOO_IMAGE", "")),
-             "odoo_source": hlib.git("rev-parse", "HEAD", cwd=hlib.REPO_ROOT / source)
-             if source else "",
-             "odoo_conf": hlib.render_odoo_conf(env),
-             "modules": {m: tree_digest(dirs[m]) if m in dirs else "" for m in modules}}
-    key = hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
-    return env["TEST_DB"] + TEMPLATE_INFIX + key[:12]
-
-
-def psql_ok(env, sql, run_dir, name):
-    rc, out = run_logged(hlib.psql_args(env, sql), run_dir / f"{name}.log")
-    return rc == 0, out.strip()
-
-
-FILESTORE_SCRIPTS = {
-    # a database without attachments has no filestore folder
-    "cp": '[ ! -d "$1" ] || cp -a "$1" "$2"',
-    "mv": '[ ! -d "$1" ] || mv "$1" "$2"',
-    "rm": 'rm -rf "$1"',
-}
-
-
-def filestore(action, *dbs, run_dir):
-    """cp/mv the filestore of dbs[0] to dbs[1], or rm the one of dbs[0], in the Odoo data
-    directory (the dev stack's in dev DB mode)."""
-    paths = [f"/var/lib/odoo/filestore/{db}" for db in dbs]
-    rc, _out = run_logged(["run", "--rm", "-T", "--entrypoint=sh", "odoo", "-c",
-                           FILESTORE_SCRIPTS[action], "filestore", *paths],
-                          run_dir / f"filestore-{action}.log")
-    return rc == 0
-
-
-def drop_db(env, db, run_dir):
-    psql_ok(env, f'DROP DATABASE IF EXISTS "{db}" WITH (FORCE)', run_dir, "fresh-drop")
-    filestore("rm", db, run_dir=run_dir)
-
-
-def psql_alone(env, sql, db, run_dir, name):
-    """Run sql, which needs db to have no session: PostgreSQL refuses to copy or rename a
-    database while a session is open on it, and the running Odoo opens one on every database
-    it sees. Its sessions are closed first; retried, since it may open another."""
-    for _attempt in range(3):
-        psql_ok(env, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = "
-                f"{hlib.sql_literal(db)}", run_dir, "template-sessions")
-        done, _out = psql_ok(env, sql, run_dir, name)
-        if done:
-            return True
-        time.sleep(1)
-    return False
-
-
-def copy_db(env, template, db, run_dir):
-    """CREATE DATABASE db TEMPLATE template, with its filestore."""
-    return (psql_alone(env, f'CREATE DATABASE "{db}" TEMPLATE "{template}"', template, run_dir,
-                       "template-copy")
-            and filestore("cp", template, db, run_dir=run_dir))
-
-
-def ensure_template(env, modules, run_dir):
-    """The name of a template database with modules installed, built when missing, or None
-    when it cannot be built (the full install then reports why)."""
-    name = template_name(env, modules)
-    _ok, out = psql_ok(env, f"SELECT 1 FROM pg_database WHERE datname = "
-                       f"{hlib.sql_literal(name)}", run_dir, "template-check")
-    if out == "1":
-        return name
-    building = name + "_build"
-    drop_db(env, building, run_dir)
-    step(f"L3 system: building the template DB of the fresh install ({','.join(modules)}); "
-         "the next runs reuse it")
-    rc, out = run_logged(["run", "--rm", "-T", "odoo", "odoo", "-d", building, "-i",
-                          ",".join(modules), "--stop-after-init"], run_dir / "template-build.log")
-    if rc != 0 or odoo_error_blocks(out):
-        drop_db(env, building, run_dir)
-        return None
-    # renamed only once complete, so a build that was cut short is never used
-    renamed = psql_alone(env, f'ALTER DATABASE "{building}" RENAME TO "{name}"', building,
-                         run_dir, "template-rename")
-    if not renamed or not filestore("mv", building, name, run_dir=run_dir):
-        drop_db(env, building if not renamed else name, run_dir)
-        return None
-    # the templates of older images or dependencies are not used any more
-    prefix = env["TEST_DB"] + TEMPLATE_INFIX
-    _ok, out = psql_ok(env, "SELECT string_agg(datname, ',') FROM pg_database WHERE "
-                       f"left(datname, {len(prefix)}) = {hlib.sql_literal(prefix)}",
-                       run_dir, "template-list")
-    for old in out.split(","):
-        if old.strip() and old.strip() != name:
-            drop_db(env, old.strip(), run_dir)
-    return name
-
-
-def fresh_install(env, names, run_dir):
-    db = fresh_db(env)
-    modules = ",".join(names) or "base"
-    drop_db(env, db, run_dir)
-    template = ensure_template(env, template_modules(env, names), run_dir) if names else None
-    if template and not copy_db(env, template, db, run_dir):
-        drop_db(env, db, run_dir)
-        template = None
-    log = run_dir / "fresh-install.log"
-    step(f"L3 system: install {modules} on a fresh DB '{db}'"
-         + (" (copied from the template DB)" if template else ""))
-    rc, out = run_logged(["run", "--rm", "-T", "odoo", "odoo", "-d", db, "-i", modules,
-                          "--stop-after-init"], log)
-    drop_db(env, db, run_dir)
-    blocks = odoo_error_blocks(out)
-    if rc != 0 or blocks:
-        for block in blocks[:5] or [out]:
-            redpen_from_text("L3 system", "module install on a fresh DB failed", block, log)
-        return False
-    return True
-
-
-def update_dev_db(env, modules, run_dir, result):
-    """Dev DB mode: check DEV_DB, then update the modules on it (never install, never drop)."""
-    dev_db = env["DEV_DB"].strip()
-    pen = hlib.dev_db_check(env)
-    if pen:
-        print(pen, file=sys.stderr)
-        raise LayerFailed(result)
-    state = hlib.load_state()
-    branch, last = hlib.current_branch(), state.get("dev_db_branch")
-    if last and branch and last != branch:
-        print(f"⚠ the dev DB '{dev_db}' was last updated from branch {last}, this is {branch}: "
-              "its schema and data may hold that branch's changes. If a test fails on data it "
-              "did not create, restore the dev DB.", flush=True)
-    if not modules:
-        return
-    log = run_dir / "dev-db-update.log"
-    step(f"L3 system: odoo -u {','.join(modules)} on the dev DB '{dev_db}'")
-    rc, out = run_logged(["run", "--rm", "-T", "odoo", "odoo",
-                          f"--config={hlib.NODEMO_CONF_MOUNT}", "-d", dev_db,
-                          "-u", ",".join(modules), "--stop-after-init"], log)
-    blocks = odoo_error_blocks(out)
-    if rc != 0 or blocks:
-        for block in blocks[:5] or [out]:
-            redpen_from_text("L3 system", f"module update on the dev DB '{dev_db}' failed",
-                             block, log)
-        raise LayerFailed(result)
-    state["dev_db_branch"] = branch
-    hlib.save_state(state)
-
-
-def layer_system(env, e2e_files, full, fresh, modules, run_dir):
+def layer_system(env, e2e_files, full, changed, modules, run_dir):
     targets = ["e2e"] if full else e2e_files
     missing = [f for f in targets if not (hlib.REPO_ROOT / f).exists()]
     dev = hlib.dev_mode(env)
-    e2e_db = env["DEV_DB"].strip() if dev else env.get("TEST_DB", "harness_test")
+    e2e_db = hlib.harness_db(env)
     # the report becomes committed evidence: the setting's name, not this developer's database
     result = {"status": "fail", "e2e_targets": targets, "full_suite": full,
               "e2e_db": "DEV_DB" if dev else e2e_db}
@@ -553,8 +531,8 @@ def layer_system(env, e2e_files, full, fresh, modules, run_dir):
                           "Write the test in e2e/ (see e2e/test_smoke.py and the odoo_page fixture "
                           "in e2e/conftest.py), then verify again.")
         raise LayerFailed(result)
-    if dev:
-        update_dev_db(env, modules, run_dir, result)
+    if dev and not MODULES_LOADED:
+        update_modules(env, changed, modules, run_dir, result)
     step("L3 system: restarting Odoo with the new code")
     if not restart_odoo(run_dir):
         hlib.print_redpen("L3 system", "Odoo did not come back healthy after restart",
@@ -570,8 +548,7 @@ def layer_system(env, e2e_files, full, fresh, modules, run_dir):
                           "pytest", *targets,
                           "--base-url", "http://odoo:8069", "--output", rel(artifacts),
                           "--tracing", "retain-on-failure", "--screenshot", "only-on-failure",
-                          "-p", "harness_guide", "-p", "no:cacheprovider", "-q"], log,
-                         hlib.dev_e2e_env(env) if dev else None)
+                          "-p", "harness_guide", "-p", "no:cacheprovider", "-q"], log)
     counts = parse_pytest(out)
     result.update(counts, artifacts=rel(artifacts), log=rel(log))
     if rc != 0 or counts["failed"] or counts["errors"] or not counts["passed"]:
@@ -588,10 +565,6 @@ def layer_system(env, e2e_files, full, fresh, modules, run_dir):
         redpen_from_text("L3 system", "the server logged errors during the e2e run",
                          "\n".join(log_errors), server_log)
         raise LayerFailed(result)
-    if fresh:
-        result["fresh_install"] = fresh_install(env, modules, run_dir)
-        if not result["fresh_install"]:
-            raise LayerFailed(result)
     result["status"] = "pass"
     ok(f"L3 system: {counts['passed']} e2e test(s) passed on '{e2e_db}'"
        f"{' (full suite)' if full else ''}, clean server log")
@@ -616,7 +589,7 @@ def digest(*parts):
 def modules_digest(env, names):
     """The code of the modules and of every dependency the host can read."""
     dirs = addon_dirs(env)
-    names = sorted(set(names) | set(template_modules(env, names)))
+    names = sorted(set(names) | set(dependencies(env, names)))
     return {n: tree_digest(dirs[n]) for n in names if n in dirs}
 
 
@@ -626,16 +599,22 @@ def common_inputs(env):
             image_id(env.get("ODOO_IMAGE", "")), env.get("ODOO_VERSION", "")]
 
 
-def layer_keys(env, args, changed, scope, since, full):
+def layer_keys(env, args, changed, modified, scope, since, full):
     common = common_inputs(env)
     rcfiles = {f: (hlib.REPO_ROOT / f).read_text() for f in PYLINT_RCFILES
                if (hlib.REPO_ROOT / f).is_file()}
     static = digest("static", common, modules_digest(env, changed) if changed else {},
                     rcfiles, hlib.git("rev-parse", since) if since else "")
-    runtime = digest("runtime", common, sorted(args.tags), modules_digest(env, scope))
+    tagged = tagged_modules(args.tags)
+    # In dev DB mode which modules are installed depends on the branch's changes (and main()
+    # runs L2 and L3 again when another branch updated the dev DB since).
+    dev = hlib.dev_mode(env)
+    database = [hlib.harness_db(env), hlib.current_branch() if dev else "", sorted(modified)]
+    runtime = digest("runtime", common, database, sorted(args.tags),
+                     modules_digest(env, set(scope) | tagged))
     e2e = hlib.REPO_ROOT / "e2e"
-    system = digest("system", runtime, sorted(args.e2e), full, args.fresh_install,
-                    tree_digest(e2e) if e2e.is_dir() else "", hlib.dev_mode(env))
+    system = digest("system", runtime, sorted(args.e2e), full,
+                    tree_digest(e2e) if e2e.is_dir() else "")
     return {"static": static, "runtime": runtime, "system": system}
 
 
@@ -661,8 +640,6 @@ def parse_args(argv):
     p.add_argument("--tags", action="append", default=[], help="Odoo --test-tags spec")
     p.add_argument("--e2e", action="append", default=[], help="e2e test file")
     p.add_argument("--full-e2e", action="store_true", help="run the whole e2e suite")
-    p.add_argument("--fresh-install", action="store_true",
-                   help="also install the modules on a fresh DB (L3)")
     p.add_argument("--report", type=Path, help="where to write the JSON report")
     p.add_argument("--no-cache", action="store_true",
                    help="run every layer, even one that passed with the same inputs")
@@ -689,9 +666,11 @@ def main(argv=None):
         changed = sorted(set(changed) | set(hlib.changed_modules(env, start)))
         third_party = sorted(set(third_party) | set(
             hlib.changed_modules(env, start, hlib.third_party_roots(env))))
+    modified = set(changed) | set(third_party)
     if args.feature:
-        modified = set(changed) | set(third_party)
-        scope = sorted(modified | set(hlib.dependents(env, modified)))
+        # only what the feature changes: Odoo updates the installed modules depending on them
+        # by itself, and runs only the feature's own Odoo tests (layer_runtime)
+        scope = sorted(modified)
     else:
         scope = sorted(set(hlib.custom_modules(env)) | set(third_party))
     report["changed_modules"] = changed
@@ -718,20 +697,26 @@ def main(argv=None):
                       else f"shared files {', '.join(shared[:5])}")
             step(f"cross-component change ({reason}): full e2e suite required")
     if third_party:
-        step(f"third-party modules changed on this branch are updated and tested: "
+        step(f"third-party modules changed on this branch are updated"
+             f"{'' if args.feature else ' and tested'}: "
              f"{', '.join(third_party)}")
-    if args.feature and set(scope) != set(changed) | set(third_party):
-        step(f"modules depending on the change are tested too: "
-             f"{', '.join(sorted(set(scope) - set(changed) - set(third_party)))}")
 
     since = hlib.base_ref(env) or start
     layers = [(1, "static", lambda: layer_static(env, changed, since, run_dir)),
-              (2, "runtime", lambda: layer_runtime(env, args.tags, scope, run_dir)),
-              (3, "system", lambda: layer_system(env, args.e2e, full, args.fresh_install,
-                                                 scope, run_dir))]
+              (2, "runtime", lambda: layer_runtime(env, args.tags, scope, modified, run_dir,
+                                                   own_tests_only=bool(args.feature))),
+              (3, "system", lambda: layer_system(env, args.e2e, full, modified, scope, run_dir))]
     run_started = time.monotonic()
     use_cache = not (args.no_cache or os.environ.get("HARNESS_NO_CACHE"))
-    keys = layer_keys(env, args, changed, scope, since, full)
+    keys = layer_keys(env, args, changed, modified, scope, since, full)
+    # The dev DB was last updated from another branch: what passed before may not hold on it.
+    # Forgotten for good, so a failed L3 is not followed by the old green one on a retry.
+    last = hlib.load_state().get("dev_db_branch")
+    if hlib.dev_mode(env) and last and last != hlib.current_branch():
+        cache = load_cache()
+        dropped = [cache.pop(keys[name], None) for name in ("runtime", "system")]
+        if any(dropped):
+            save_cache(cache)
     try:
         for number, name, fn in layers:
             if args.only and args.only != number:
@@ -756,6 +741,8 @@ def main(argv=None):
         report["layers"][name] = {**exc.args[0],
                                   "duration_s": round(time.monotonic() - layer_started, 1)}
     finally:
+        # the modules L2 loaded and tested, not those a database without them left out
+        report["tested_modules"] = report["layers"].get("runtime", {}).get("modules", [])
         duration = time.monotonic() - run_started
         report["duration_s"] = round(duration, 1)
         report["steps"] = TIMINGS

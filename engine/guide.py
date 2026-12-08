@@ -131,20 +131,10 @@ def cmd_capture(args):
                       for key in ("changed_modules", "changed_third_party_modules")
                       for m in evidence_record(f).get("report", {}).get(key, [])})
     # Dev DB mode: the guide is for the developers, so it shows their database, as verify's e2e.
-    dev = hlib.dev_mode(env)
-    if dev:
-        try:
-            verify.update_dev_db(env, modules, run_dir, {})
-        except verify.LayerFailed:
-            return 1
-    elif modules:
-        verify.step(f"update {','.join(modules)} on the test DB")
-        log = run_dir / "odoo-update.log"
-        rc, out = verify.run_logged(["run", "--rm", "-T", "odoo", "odoo", "-d", env["TEST_DB"],
-                                     "-u", ",".join(modules), "--stop-after-init"], log)
-        if rc != 0 or verify.odoo_error_blocks(out):
-            verify.redpen_from_text("guide", "module update on the test DB failed", out, log)
-            return 1
+    try:
+        verify.update_modules(env, modules, modules, run_dir, {}, layer="guide")
+    except verify.LayerFailed:
+        return 1
     verify.step("restart Odoo with the committed code")
     if not verify.restart_odoo(run_dir):
         hlib.print_redpen("guide", "Odoo did not come back healthy after restart",
@@ -164,7 +154,7 @@ def cmd_capture(args):
             ["run", "--rm", "-T", f"--env=PYTHONPATH={verify.E2E_PLUGINS}",
              f"--env=HARNESS_GUIDE_DIR={verify.rel(shots)}", "e2e", "pytest", *files,
              "--base-url", "http://odoo:8069", "-p", "harness_guide", "-p", "no:cacheprovider",
-             "-q"], log, hlib.dev_e2e_env(env) if dev else None)
+             "-q"], log)
         counts = verify.parse_pytest(out)
         if rc != 0 or counts["failed"] or counts["errors"] or not counts["passed"]:
             verify.redpen_from_text(

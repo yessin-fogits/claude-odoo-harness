@@ -44,8 +44,8 @@ def migrate(cr, version):
 
 - A folder named `0.0.0` runs on every version change.
 - Scripts must be idempotent enough to survive a re-run on a partially migrated DB.
-- In this harness, a migration is verified like any feature: an Odoo test or the
-  fresh-install + upgrade layer of `odoo-harness feature verify`.
+- In this harness, a migration is verified like any feature: an Odoo test, run by
+  the upgrade (`-u`) of the module in the runtime layer of `odoo-harness feature verify`.
 
 ## Moving code from an older Odoo version
 

@@ -28,7 +28,7 @@ This is a whole Odoo project. Its own modules are in `{{CUSTOM_ADDONS}}`; third-
 - After each edit of a module file, fast static checks run on that file. Fix what they report right away.
 - When you end a turn, the harness records the current state in `.harness/` (never versioned) and refuses to stop if the state is unclean: static check failures, a broken feature list, or code changed this session without the task's notes (`tasks/<task>.md`) being updated.
 - Several developers work on this repository, each on their own task branch. A branch changes only the files of its own task (`tasks/<task>.*`); a feature in progress on another branch is a teammate's, not yours.
-- Edits of tasks/*.json, harness/evidence/, the harness engine, Odoo core/enterprise code and deployment files, any drop of a database other than the test DB, and pushes to shared branches are denied.
+- Edits of tasks/*.json, harness/evidence/, the harness engine, Odoo core/enterprise code and deployment files, dropping the dev DB (`DEV_DB`) or deleting docker volumes, and pushes to shared branches are denied. Any other database is yours, like a developer's: create one when you need it (another Odoo version, an experiment), and drop it when you are done.
 
 # Work Rules
 - Work on one feature at a time (WIP = 1).
@@ -80,10 +80,10 @@ A feature is done only when ALL of these are true:
 # Validation Hierarchy
 Completion is judged by the harness, in three layers:
 1. Syntax and static analysis: Python compiles, XML is valid, manifest is consistent, pylint-odoo, project checks in `harness/checks/`.
-2. Runtime behaviour: Odoo unit tests (level 1) and integration tests (level 2): module install/upgrade on a test DB, cross-model flows.
+2. Runtime behaviour: Odoo unit tests (level 1) and integration tests (level 2): module install/upgrade, cross-model flows.
 3. System confirmation: Playwright e2e tests (level 3) against a running instance. Every feature has its own e2e test. The full e2e suite must pass when a change touches more than one module or shared components.
 
-The tests run on a disposable database with demo data. When the developer sets `DEV_DB` in their `harness/dev.local.env` (dev DB mode), the e2e tests run on the developer's database instead: a neutralized copy of the client's data, updated by verify and never reset. The tests cover the modules you changed and every custom module that depends on them. Problems in modules you did not touch do not block you: `odoo-harness static --all` lists them as debt. When you touch a module, you own the problems on the lines you change and those that block your feature; report the others, do not fix them now.
+The tests run on a disposable database with demo data. When the developer sets `DEV_DB` in their `harness/dev.local.env` (dev DB mode), every test runs on the developer's database instead, like the developer would: a neutralized copy of the client's data, without demo data, never reset. Verify installs the modules changed on the branch that it does not have yet and updates the others. Tests there use the client's records or create their own, never demo records. A feature verify loads only the modules you changed and runs only the tests the feature declares: its Odoo tests (`unit:` / `integration:` entries) and its e2e test. Declare an Odoo test only for logic an e2e test cannot reach quickly (a computation, a constraint); the e2e test is the feature's proof. The baseline (`odoo-harness verify`, `init`) still runs every module's tests. Problems in modules you did not touch do not block you: `odoo-harness static --all` lists them as debt. When you touch a module, you own the problems on the lines you change and those that block your feature; report the others, do not fix them now.
 
 Only the e2e test is real verification. Unit tests passing is not enough to declare a feature done.
 

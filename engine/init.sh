@@ -3,13 +3,15 @@
 # Builds the test image (the project's Dockerfile), brings the harness stack up,
 # prepares the disposable test DB with demo data, installs every custom module of
 # the project and runs the baseline verification. Safe to run again at any time.
-# In dev DB mode (DEV_DB in harness/dev.local.env) there is no harness PostgreSQL: the test DB lives on
-# the dev stack's server, and the dev DB is checked (reachable, neutralized), never created,
-# dropped or reset; the baseline verification updates it with -u for its e2e layer.
+# In dev DB mode (DEV_DB in harness/dev.local.env) there is no harness PostgreSQL and no test DB:
+# the harness works on the dev DB, on the dev stack's server, like the developer. It is checked
+# (reachable, neutralized), never created, dropped or reset; the baseline verification updates
+# the custom modules on it and runs their tests there.
 #
 #   odoo-harness init            full initialization
 #   odoo-harness init --check    quick health check (no install, no tests)
-#   odoo-harness init --reset    drop the test DB and its filestore, then full initialization
+#   odoo-harness init --reset    drop the test DB and the databases older harness versions left
+#                                (never the dev DB), then full initialization
 set -uo pipefail
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -110,7 +112,7 @@ check() {
             failed=1
         fi
     done
-    if dev_mode || grep -qx db <<<"$running"; then
+    if ! dev_mode && grep -qx db <<<"$running"; then
         if test_db_exists; then
             ok "test DB '$TEST_DB' exists"
         else
@@ -142,11 +144,25 @@ reset_test_db() {
             "Set TEST_DB in harness/harness.env to a database name, not a path (harness_test)."
         exit 1
     fi
-    dev_mode && step "the dev database '$DEV_DB' is never reset; only the test DB is"
-    step "dropping test DB '$TEST_DB' and its filestore"
     dc stop odoo >/dev/null 2>&1
-    psql_db "DROP DATABASE IF EXISTS \"${TEST_DB//\"/\"\"}\" WITH (FORCE)" >/dev/null
-    dc run --rm -T --entrypoint rm odoo -rf "/var/lib/odoo/filestore/${TEST_DB}" >/dev/null 2>&1
+    if dev_mode; then
+        step "the dev database '$DEV_DB' is never reset; dropping what older harness versions left"
+    else
+        step "dropping test DB '$TEST_DB' and its filestore"
+        if ! psql_db "DROP DATABASE IF EXISTS \"${TEST_DB//\"/\"\"}\" WITH (FORCE)" >/dev/null; then
+            redpen env "cannot drop the test DB '$TEST_DB'" \
+                "The reset starts from an empty test DB; its filestore is kept while the database stays." \
+                "Read: odoo-harness compose logs db. Fix it, then re-run odoo-harness init --reset."
+            exit 1
+        fi
+        dc run --rm -T --entrypoint rm odoo -rf "/var/lib/odoo/filestore/${TEST_DB}" >/dev/null 2>&1
+    fi
+    python3 "$ENGINE_DIR/hlib.py" leftovers || {
+        redpen env "some databases older harness versions left could not be dropped" \
+            "The reset drops them (never the dev DB); the lines above say which and why." \
+            "Fix what they report, then re-run odoo-harness init --reset."
+        exit 1
+    }
 }
 
 install_modules() {
@@ -174,7 +190,7 @@ start_server() {
             "Read: odoo-harness compose logs odoo. Fix the first error, then re-run odoo-harness init."
         return 1
     fi
-    ok "Odoo running on http://localhost:${ODOO_PORT} (db: $TEST_DB)"
+    ok "Odoo running on http://localhost:${ODOO_PORT} (db: $(dev_mode && echo "$DEV_DB" || echo "$TEST_DB"))"
 }
 
 baseline_verify() {
@@ -220,7 +236,8 @@ fi
 rm -f "$REPO_ROOT/.harness/verify-cache.json"
 [ "$mode" = reset ] && reset_test_db
 
-install_modules || exit 1
+# In dev DB mode the baseline verification loads the modules on the dev DB itself.
+dev_mode || install_modules || exit 1
 start_server || exit 1
 baseline_verify || exit 1
 ok "baseline OK"
