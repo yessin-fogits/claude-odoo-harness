@@ -76,7 +76,7 @@ Il enchaîne ensuite quatre étapes :
 
 | Étape | Résultat |
 |---|---|
-| 1. Environnement de test | L'image du projet avec son propre PostgreSQL, son port et une base de test jetable, et tous les modules personnalisés installés. Votre stack de développement n'est pas touchée. En mode base de dev (`DEV_DB`), il utilise votre PostgreSQL de dev et lance les tests e2e sur votre base de dev (neutralisée, mise à jour, jamais réinitialisée). |
+| 1. Environnement de test | L'image du projet avec son propre PostgreSQL, son port et une base de test jetable, et tous les modules personnalisés installés. Votre stack de développement n'est pas touchée. En mode base de dev (`DEV_DB`), il n'a pas de base à lui : il travaille sur votre base de dev, comme vous (neutralisée, sans données de démo, jamais réinitialisée), et y lance tous les tests. |
 | 2. Tests | Un test qui passe à chaque niveau : unitaire, intégration et e2e |
 | 3. `BOOTSTRAP.md` | Comment démarrer, vérifier et réinitialiser le projet, à relire par vous |
 | 4. `tasks/` | Le travail découpé en petites fonctionnalités, un fichier par tâche, à relire par vous. À plusieurs développeurs, chacun ajoute les fonctionnalités d'une tâche quand il la prend |
@@ -153,8 +153,11 @@ La vérification se déroule dans cet ordre et s'arrête au premier échec :
 
 1. **Statique** : syntaxe, XML, manifestes, contrôles du projet et pylint-odoo, sur les modules
    personnalisés modifiés.
-2. **Tests Odoo** : sur la base de test, pour les modules modifiés (addons tiers compris) et tous
-   les modules personnalisés qui en dépendent.
+2. **Tests Odoo** : sur la base de test (en mode base de dev, sur votre base de dev). Une
+   fonctionnalité charge seulement les modules qu'elle modifie (addons tiers compris) et ne lance
+   que les tests Odoo qu'elle déclare (`unit:` / `integration:`) ; une fonctionnalité qui n'a
+   qu'un test e2e est vérifiée par lui. La vérification de base (`odoo-harness verify`, `init`)
+   lance toujours les tests de tous les modules.
 3. **Bout en bout** : tests Playwright, avec un log serveur propre.
 
 Les erreurs de syntaxe, de XML, de manifeste et de CSV de sécurité bloquent toujours. Les
@@ -166,7 +169,7 @@ contrôles du projet et pylint ne bloquent que sur les lignes modifiées sur la 
 |---|---|
 | `init` | Construit l'environnement de test |
 | `init --check` | Lance un contrôle de santé rapide |
-| `init --reset` | Supprime la base de test et reconstruit tout |
+| `init --reset` | Supprime la base de test et les bases laissées par les anciennes versions du harness (jamais la base de dev), puis reconstruit tout |
 | `compose ...` | Lance `docker compose` sur la stack du harness, par exemple `compose ps` ou `compose logs odoo` |
 
 **Disque.** Les images d'outils lint et e2e (environ 1,5 Go) existent une fois par machine,
@@ -322,7 +325,8 @@ git (par exemple `extra-addons/l10n_tn_account`, branche `19.0` dans `.gitmodule
 peut modifier à la fois le projet et un tel module. Le harness gère ce cas :
 
 - La vérification regarde dans le sous-module. Un module partagé modifié est analysé, mis à
-  jour et testé comme un module du projet, avec les modules du projet qui en dépendent.
+  jour et testé comme un module du projet (Odoo met aussi à jour les modules du projet qui en
+  dépendent).
 - `odoo-harness gitlab mr <tâche>` le livre en deux merge requests :
   - **Premier lancement :** il pousse le commit du sous-module sur la branche `<tâche>` de son
     projet et ouvre la merge request de ce projet (cible : la branche de `.gitmodules`). Il

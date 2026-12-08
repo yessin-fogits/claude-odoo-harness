@@ -71,7 +71,7 @@ It then goes through four steps:
 
 | Step | Result |
 |---|---|
-| 1. Test environment | The project's image with its own PostgreSQL, port and disposable test database, and every custom module installed. Your dev stack is not touched. In dev DB mode (`DEV_DB`), it uses your dev PostgreSQL instead and runs the e2e tests on your dev database (neutralized, updated, never reset). |
+| 1. Test environment | The project's image with its own PostgreSQL, port and disposable test database, and every custom module installed. Your dev stack is not touched. In dev DB mode (`DEV_DB`), it has no database of its own: it works on your dev database, like you (neutralized, no demo data, never reset), and runs every test there. |
 | 2. Tests | One passing test at each level: unit, integration and e2e |
 | 3. `BOOTSTRAP.md` | How to start, verify and reset the project, for you to review |
 | 4. `tasks/` | The work split into small features, one file per task, for you to review. With several developers, each one adds a task's features when taking it |
@@ -147,8 +147,10 @@ Verification runs in this order and stops at the first failure:
 
 1. **Static**: syntax, XML, manifests, project checks and pylint-odoo, on the changed custom
    modules.
-2. **Odoo tests**: on the test database, for the changed modules (third-party ones included)
-   and every custom module that depends on them.
+2. **Odoo tests**: on the test database (in dev DB mode, on your dev database). A feature
+   loads only the modules it changes (third-party ones included) and runs only the Odoo tests
+   it declares (`unit:` / `integration:`); a feature with only an e2e test is verified by it.
+   The baseline (`odoo-harness verify`, `init`) still runs every module's tests.
 3. **End-to-end**: Playwright tests, with a clean server log.
 
 Syntax, XML, manifest and security CSV errors always block. Project checks and pylint block
@@ -160,7 +162,7 @@ only on lines changed on the branch.
 |---|---|
 | `init` | Builds the test environment |
 | `init --check` | Runs a quick health check |
-| `init --reset` | Drops the test database and rebuilds from scratch |
+| `init --reset` | Drops the test database and the databases older harness versions left (never the dev DB), then rebuilds |
 | `compose ...` | Runs `docker compose` on the harness stack, such as `compose ps` or `compose logs odoo` |
 
 **Disk.** The lint and e2e tool images (about 1.5 GB) exist once per machine, shared by every
@@ -312,7 +314,7 @@ example `extra-addons/l10n_tn_account`, branch `19.0` in `.gitmodules`). A task 
 both the project and such a module. The harness handles that case:
 
 - Verify looks inside the submodule. A changed shared module is linted, upgraded and tested
-  like a custom one, along with the project's modules that depend on it.
+  like a custom one (Odoo also updates the project's modules that depend on it).
 - `odoo-harness gitlab mr <task>` ships it in two merge requests:
   - **First run:** it pushes the submodule's commit to the branch `<task>` of its project and
     opens that project's merge request (target: the `.gitmodules` branch). It also opens this

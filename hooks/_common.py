@@ -130,8 +130,9 @@ def engine_lib():
 
 def load_env(root):
     """The project's settings as the engine reads them: harness.env and this machine's
-    harness/dev.local.env (the guard protects a local ENTERPRISE_DIR and DEV_DB too)."""
-    return engine_lib().read_settings(root)[0]
+    harness/dev.local.env (the guard protects a local ENTERPRISE_DIR and DEV_DB too), real
+    environment variables winning."""
+    return engine_lib().load_env(root)
 
 
 def settings_notes(root):

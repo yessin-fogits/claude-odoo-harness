@@ -153,8 +153,9 @@ instead of keeping two. Show the section to the user; initialization does not fi
 ## Step 1: executable environment
 Run `odoo-harness init`. It builds the project image, or with the fogits dev stack uses the
 dev stack's image and Odoo source as they are, starts the harness stack (its own
-database and port, never the dev stack), installs every custom module on a fresh test
-database with demo data, then runs the baseline verification. It must end with
+database and port, never the dev stack), installs every custom module on a test database
+with demo data (in dev DB mode: updates them on the dev DB), then runs the baseline
+verification. It must end with
 `✓ baseline OK`.
 - When the dev stack's image is missing, init prints the `docker build` command: give it to
   the user, never run it yourself. Do not pass `--dockerfile` to the installer when it
@@ -164,9 +165,9 @@ database with demo data, then runs the baseline verification. It must end with
   it only if they agree (it becomes the first feature); never weaken the harness to pass.
 - Problems in deployment files (Dockerfile, configs) are fixed by a human: explain what and why.
 
-Dev DB mode (optional): ask the user, in one question, whether the e2e tests should run on
-their dev database (a copy of the client's data from production or staging) instead of the
-test DB. If yes, fill `DEV_DB`, `DEV_DB_HOST`, `DEV_DB_PORT`, `DEV_DB_USER`, `DEV_NETWORK` and
+Dev DB mode (optional): ask the user, in one question, whether the harness should work on
+their dev database (a copy of the client's data from production or staging), running the Odoo
+and e2e tests there, instead of a test DB with demo data. If yes, fill `DEV_DB`, `DEV_DB_HOST`, `DEV_DB_PORT`, `DEV_DB_USER`, `DEV_NETWORK` and
 `DEV_DATA_DIR` in `harness/dev.local.env` (read them from the dev compose file and
 `docker network ls`; the comments there explain each one), and ask the user to write
 `DEV_DB_PASSWORD`, `DEV_ODOO_LOGIN` and `DEV_ODOO_PASSWORD` there (never write a password

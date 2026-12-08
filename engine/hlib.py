@@ -6,7 +6,8 @@
     hlib.py runtime     write .harness/odoo.conf from the settings
     hlib.py compose ... run docker compose on the harness stack (`odoo-harness compose`)
     hlib.py psql SQL    run one SQL statement on the harness's PostgreSQL server, print the rows
-    hlib.py devcheck    check the dev database (DEV_DB) before the e2e layer uses it
+    hlib.py devcheck    check the dev database (DEV_DB) before the harness works on it
+    hlib.py leftovers   drop the databases older harness versions left (init --reset)
     hlib.py submodules  check that the submodules holding addons are checked out
     hlib.py prune-images  remove the tool images no project uses any more (init)
 
@@ -60,9 +61,6 @@ EVIDENCE_DIR = HARNESS_DIR / "evidence"
 STATE_DIR = REPO_ROOT / ".harness"
 STATE_FILE = STATE_DIR / "state.json"
 ODOO_CONF = STATE_DIR / "odoo.conf"
-# Dev DB mode: the same config without demo data, mounted for the commands on the dev DB.
-ODOO_NODEMO_CONF = STATE_DIR / "odoo-nodemo.conf"
-NODEMO_CONF_MOUNT = "/etc/odoo/odoo-nodemo.conf"
 
 STATES = ("not_started", "in_progress", "blocked", "passing")
 # The keys stored in tasks/<task>.json. In memory each feature also carries `task`, the Odoo
@@ -160,10 +158,10 @@ def ensure_local_env():
     return True
 
 
-def load_env():
+def load_env(repo_root=None):
     """The settings of read_settings(); real environment variables win."""
-    values = read_settings(REPO_ROOT)[0]
-    for key in {*values, *SECRET_KEYS}:
+    values = read_settings(repo_root or REPO_ROOT)[0]
+    for key in {*values, *LOCAL_KEYS}:
         if key in os.environ:
             values[key] = os.environ[key]
     return values
@@ -177,10 +175,11 @@ def shell_exports(env):
 
 
 # --- dev database mode ------------------------------------------------------
-# With DEV_DB set, the harness has no PostgreSQL of its own: its Odoo uses the dev stack's
-# server, for the disposable TEST_DB (demo data, unit and integration tests) and for DEV_DB
-# (the developer's database, a neutralized copy of the client's data, e2e tests). DEV_DB is
-# updated with -u, never created, dropped or reset.
+# With DEV_DB set, the harness has no PostgreSQL of its own and no test DB: its Odoo uses the
+# dev stack's server and works on DEV_DB only, like the developer: the developer's database, a
+# neutralized copy of the client's data, without demo data. The Odoo tests and the e2e tests
+# run there. The modules changed on the branch are installed (-i) when the dev DB does not have
+# them yet, the others updated (-u); the dev DB is never created, dropped or reset.
 
 def dev_mode(env):
     return bool(env.get("DEV_DB", "").strip())
@@ -209,12 +208,8 @@ def dev_config_problems(env):
     if not dev_mode(env):
         return []
     problems = []
-    dev_db, test_db = env["DEV_DB"].strip(), env.get("TEST_DB", "").strip()
-    # init --reset deletes filestore/<TEST_DB>, inside the dev data directory in this mode
-    if not safe_test_db(test_db):
-        problems.append("TEST_DB must be set and must not be a path (/, . or ..)")
-    if dev_db == test_db:
-        problems.append("DEV_DB and TEST_DB must differ: init --reset drops the test DB")
+    if "," in env["DEV_DB"]:
+        problems.append("DEV_DB must not hold a comma (Odoo reads -d a,b as two databases)")
     if not env.get("DEV_DB_HOST", "").strip():
         problems.append("DEV_DB_HOST is empty")
     data_dir = env.get("DEV_DATA_DIR", "").strip()
@@ -250,11 +245,12 @@ def psql(env, sql, db="postgres"):
 
 
 def dev_db_check(env):
-    """The first reason the e2e layer must not run on DEV_DB, as a RedPen, or None."""
+    """The first reason the harness must not work on DEV_DB, as a RedPen, or None."""
     problems = dev_config_problems(env)
     if problems:
         return RedPen("dev db", "the dev database settings are incomplete: " + "; ".join(problems),
-                      "The e2e layer runs on the dev database only with complete, safe settings.",
+                      "The harness works on the dev database only with complete, safe "
+                      "settings.",
                       f"Fill DEV_* and the logins in harness/{LOCAL_ENV_NAME} (see the comments "
                       "there), or empty DEV_DB to test on the test DB.")
     dev_db = env["DEV_DB"].strip()
@@ -275,12 +271,50 @@ def dev_db_check(env):
                         "WHERE key = 'database.is_neutralized'", db=dev_db)
     if rc != 0 or out.lower() not in ("true", "1"):
         return RedPen("dev db", f"the dev database '{dev_db}' is not neutralized",
-                      "It holds the client's data: without neutralization the e2e tests can send "
+                      "It holds the client's data: without neutralization the tests can send "
                       "real e-mails, run scheduled actions and call payment, shipping or EDI "
                       "services.",
                       f"Neutralize it (odoo-bin neutralize -d {dev_db}, in the dev "
                       "stack), then run the command again.")
     return None
+
+
+def leftover_dbs(env, names):
+    """The databases among `names` that older engines created and nothing uses any more: the
+    fresh-install DB and the template DBs of engine 3.7 (<TEST_DB>_fresh, <TEST_DB>_tpl_<hash>),
+    and in dev DB mode the test DB itself. Never DEV_DB."""
+    test_db = env.get("TEST_DB", "harness_test").strip()
+    if not safe_test_db(test_db):
+        return []
+    dev_db = env.get("DEV_DB", "").strip().lower()
+    pattern = re.compile(rf"{re.escape(test_db)}(_fresh|_tpl_[0-9a-f]{{12}}(_build)?)")
+    return [n for n in names if (pattern.fullmatch(n) or (dev_mode(env) and n == test_db))
+            and n.lower() != dev_db]
+
+
+def drop_leftover_dbs(env):
+    """Drop leftover_dbs() with their filestore (removed only once the drop succeeded).
+    False when one could not be listed, dropped or cleaned."""
+    rc, out = psql(env, "SELECT datname FROM pg_database")
+    if rc != 0:
+        print(f"✗ cannot list the databases: {out[-300:]}", file=sys.stderr)
+        return False
+    done = True
+    for name in leftover_dbs(env, out.splitlines()):
+        quoted = name.replace('"', '""')
+        rc, out = psql(env, f'DROP DATABASE IF EXISTS "{quoted}" WITH (FORCE)')
+        if rc != 0:
+            print(f"✗ cannot drop '{name}': {out[-300:]}", file=sys.stderr)
+            done = False
+            continue
+        removed = subprocess.run(compose_cmd(env) + [
+            "run", "--rm", "-T", "--entrypoint", "rm", "odoo", "-rf",
+            f"/var/lib/odoo/filestore/{name}"], cwd=REPO_ROOT, env=compose_env(env),
+            capture_output=True).returncode == 0
+        done = done and removed
+        print(f"✓ dropped '{name}', a database older harness versions left"
+              + ("" if removed else " (its filestore could not be removed)"))
+    return done
 
 
 def compose_files(env):
@@ -299,10 +333,16 @@ def compose_files(env):
     return files
 
 
-def render_odoo_conf(env, demo=True):
-    """The test runtime's odoo.conf, from the engine template and the settings.
-    demo=False: the config of the commands on the dev DB, where a module that -u installs
-    (a new dependency) must not load demo data into the client's copy."""
+def harness_db(env):
+    """The database the harness works on: DEV_DB in dev DB mode, else the test DB."""
+    return env["DEV_DB"].strip() if dev_mode(env) else env.get("TEST_DB", "harness_test")
+
+
+def render_odoo_conf(env):
+    """The test runtime's odoo.conf, from the engine template and the settings. In dev DB
+    mode without demo data: a module the harness installs on the client's copy (a new module,
+    a new dependency) must not load demo records into it."""
+    demo = not dev_mode(env)
     mounts = [f"/mnt/repo/{p}" for p in env_list(env, "CUSTOM_ADDONS")
               + env_list(env, "THIRD_PARTY_ADDONS")]
     if env.get("ENTERPRISE_DIR", "").strip():
@@ -311,13 +351,10 @@ def render_odoo_conf(env, demo=True):
         demo = f"with_demo = {demo}"
     else:
         demo = "without_demo = False" if demo else "without_demo = all"
-    test_db = env.get("TEST_DB", "harness_test")
-    dbs = [test_db, env["DEV_DB"].strip()] if dev_mode(env) else [test_db]
     host, port, user, _password = db_server(env)
     values = {"ADDONS_PATH": ",".join(mounts), "DEMO_OPTION": demo, "DB_HOST": host,
-              "DB_PORT": port, "DB_USER": user,
-              "DBFILTER": f"^({'|'.join(map(re.escape, dbs))})$" if len(dbs) > 1
-              else f"^{re.escape(test_db)}$"}
+              "DB_PORT": port, "DB_USER": user, "DB_NAME": harness_db(env),
+              "DBFILTER": f"^{re.escape(harness_db(env))}$"}
     return re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: values[m.group(1)],
                   (ENGINE_DIR / "odoo.conf").read_text())
 
@@ -325,26 +362,26 @@ def render_odoo_conf(env, demo=True):
 def write_runtime(env=None):
     """Files the compose stack reads that are derived from the settings (not versioned)."""
     env = env or load_env()
-    files = {ODOO_CONF: render_odoo_conf(env)}
-    if dev_mode(env):
-        files[ODOO_NODEMO_CONF] = render_odoo_conf(env, demo=False)
-    for path, text in files.items():
-        if not path.is_file() or path.read_text() != text:
-            write_atomic(path, text)
+    text = render_odoo_conf(env)
+    if not ODOO_CONF.is_file() or ODOO_CONF.read_text() != text:
+        write_atomic(ODOO_CONF, text)
 
 
 def compose_env(env=None):
     """Environment of every compose call: the settings (compose interpolates the local ones
     too, the environment winning over --env-file), the engine folder with the build contexts,
-    the database server of db_server(), the e2e tests logging in to the test DB, the tool
-    images (one name per machine, tool_image)."""
+    the database server of db_server(), the e2e tests logging in to harness_db() (with the
+    developer's Odoo user in dev DB mode), the tool images (one name per machine,
+    tool_image)."""
     env = env or load_env()
     host, port, user, password = db_server(env)
     settings = {k: v for k, v in env.items() if k not in SECRET_KEYS}
+    dev = dev_mode(env)
     return {**os.environ, **settings, "HARNESS_HOME": str(ENGINE_DIR), "HARNESS_DB_HOST": host,
             "HARNESS_DB_PORT": port, "HARNESS_DB_USER": user, "HARNESS_DB_PASSWORD": password,
-            "HARNESS_E2E_DB": env.get("TEST_DB", "harness_test"),
-            "HARNESS_E2E_LOGIN": "admin", "HARNESS_E2E_PASSWORD": "admin",
+            "HARNESS_E2E_DB": harness_db(env),
+            "HARNESS_E2E_LOGIN": env.get("DEV_ODOO_LOGIN", "") if dev else "admin",
+            "HARNESS_E2E_PASSWORD": env.get("DEV_ODOO_PASSWORD", "") if dev else "admin",
             **{f"HARNESS_{name.upper()}_IMAGE": tool_image(name) for name in TOOL_IMAGES}}
 
 
@@ -389,12 +426,6 @@ def prune_tool_images(project):
         # by reference: only that tag goes, and an image a container still uses is kept
         if subprocess.run(["docker", "image", "rm", ref], capture_output=True).returncode == 0:
             print(f"✓ removed unused tool image {ref}")
-
-
-def dev_e2e_env(env):
-    """compose_env() overrides that point the e2e tests at the dev database."""
-    return {"HARNESS_E2E_DB": env["DEV_DB"].strip(), "HARNESS_E2E_LOGIN": env["DEV_ODOO_LOGIN"],
-            "HARNESS_E2E_PASSWORD": env["DEV_ODOO_PASSWORD"]}
 
 
 def compose_cmd(env=None):
@@ -1039,6 +1070,8 @@ if __name__ == "__main__":
         if pen:
             print(pen, file=sys.stderr)
             sys.exit(1)
+    elif sys.argv[1:] == ["leftovers"]:
+        sys.exit(0 if drop_leftover_dbs(load_env()) else 1)
     elif sys.argv[1:] == ["submodules"]:
         pens = submodule_problems(load_env())
         for pen in pens:
@@ -1046,4 +1079,4 @@ if __name__ == "__main__":
         sys.exit(1 if pens else 0)
     else:
         sys.exit("usage: hlib.py modules | localenv | shellenv | runtime | compose ARGS... | psql SQL | "
-                 "devcheck | submodules | prune-images")
+                 "devcheck | leftovers | submodules | prune-images")

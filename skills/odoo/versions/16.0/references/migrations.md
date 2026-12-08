@@ -45,8 +45,8 @@ def migrate(cr, version):
 - Scripts must be idempotent enough to survive a re-run on a partially migrated DB.
 - Translated columns are JSONB in 16.0 (`{"en_US": "...", "fr_FR": "..."}`): SQL that reads
   or writes them must handle the JSON, e.g. `name->>'en_US'`.
-- In this harness, a migration is verified like any feature: an Odoo test or the
-  fresh-install + upgrade layer of `odoo-harness feature verify`.
+- In this harness, a migration is verified like any feature: an Odoo test, run by
+  the upgrade (`-u`) of the module in the runtime layer of `odoo-harness feature verify`.
 
 ## Moving code from 15.0
 

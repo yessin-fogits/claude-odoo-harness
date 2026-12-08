@@ -9,9 +9,10 @@ Denies (with a red-pen reason):
   - edits of Odoo core / enterprise code, of the Enterprise checkout (ENTERPRISE_DIR) and
     of PROTECTED_PATHS (deployment files): extend in custom modules instead, a human
     changes deployment files
-  - Bash commands that write those files, drop any database but the test DB, delete docker
-    volumes, skip git hooks with --no-verify, or push to the base branch or main (task branches are
-    pushed by `odoo-harness gitlab`)
+  - Bash commands that write those files, drop the dev DB (DEV_DB, the developer's copy of the
+    client's data), delete docker volumes, skip git hooks with --no-verify, or push to the base
+    branch or main (task branches are pushed by `odoo-harness gitlab`). Any other database is
+    Claude's to create and drop, like a developer's.
 """
 
 import ast
@@ -136,11 +137,6 @@ def check_file_tool(root, env, payload, tool_input):
     check_core(root, env, rel)
 
 
-def droppable_dbs(env):
-    test_db = env.get("TEST_DB", "harness_test")
-    return {test_db, f"{test_db}_fresh"}
-
-
 def shell_segments(command):
     """Split a command into simple commands (token lists), honoring quotes.
 
@@ -210,6 +206,10 @@ def check_state_commands(command):
                  "cat/jq/git is fine.")
 
 
+# dropdb options followed by their value (-U odoo), not by the database name
+DROPDB_VALUE_OPTIONS = {"-h", "--host", "-p", "--port", "-U", "--username", "--maintenance-db"}
+
+
 def dropdb_targets(command):
     """The database of each dropdb command (the program, not the word inside an argument)."""
     segments = shell_segments(command)
@@ -220,28 +220,54 @@ def dropdb_targets(command):
     for tokens in segments:
         for i, token in enumerate(tokens):
             if token == "dropdb" or token.endswith("/dropdb"):
-                names = [t for t in tokens[i + 1:] if not t.startswith("-")]
-                targets += names[-1:] or ["<unknown>"]
+                names, args = [], iter(tokens[i + 1:])
+                for arg in args:
+                    if arg in DROPDB_VALUE_OPTIONS:
+                        next(args, None)
+                    elif not arg.startswith("-"):
+                        names.append(arg)
+                targets += names[:1] or ["<unknown>"]
     return targets
+
+
+# DROP DATABASE [IF EXISTS] "a quoted name, spaces included" | a_bare_name (shell escapes
+# around the quotes, \"name\", included)
+SQL_DROP_RE = re.compile(r"drop\s+database\s+(?:if\s+exists\s+)?"
+                         r"(?:\\?\"((?:[^\"\\]|\"\")+)\\?\"|([^\s;&|'`\"]+))", re.I)
+
+
+def sql_drop_targets(command):
+    """The names of the DROP DATABASE statements; a bare name ends where a comment starts
+    (client_dev--x is client_dev), and a comment before it makes it unreadable."""
+    return [quoted.replace('""', '"') if quoted else re.split(r"--|/\*", bare)[0] or "<unknown>"
+            for quoted, bare in SQL_DROP_RE.findall(command)]
+
+
+def unresolved(name):
+    """A drop target the guard cannot read: a shell variable or glob, a substitution, a psql
+    variable, no name."""
+    return name == "<unknown>" or name.startswith(":") or any(ch in name for ch in "$`(*?[{")
 
 
 def check_bash(root, env, command):
     check_state_commands(command)
-    test_db = env.get("TEST_DB", "harness_test")
-    drops = dropdb_targets(command)
-    drops += re.findall(r"drop\s+database\s+(?:if\s+exists\s+)?[\"'`]?([^\s;&|\"'`]+)", command, re.I)
-    for name in drops:
-        if name not in droppable_dbs(env):
-            deny(f"command drops database '{name}', not the test DB",
-                 "Only the disposable test DB is ever dropped; the dev DB and any other database "
-                 "may hold real data.",
-                 f"Use `odoo-harness init --reset` to recreate the test DB '{test_db}'. A human "
-                 "handles any other database.")
+    drops = dropdb_targets(command) + sql_drop_targets(command)
+    dev_db = env.get("DEV_DB", "").strip()
+    for name in drops if dev_db else []:
+        # PostgreSQL folds unquoted names to lower case: compare without case
+        if name.lower() == dev_db.lower() or unresolved(name):
+            deny(f"command drops the dev database '{dev_db}'" if not unresolved(name)
+                 else f"command drops a database the guard cannot name ('{name}')",
+                 "The dev DB is the developer's neutralized copy of the client's data; restoring "
+                 "it takes a human. Any other database may be dropped.",
+                 "Leave the dev DB as it is (verify updates it with -u). To drop another "
+                 "database, name it literally in the command.")
     if re.search(r"docker[\s-]+compose\b[^;&|\n]*\bdown\b[^;&|\n]*(\s-v\b|--volumes)", command) \
             or re.search(r"docker\s+volume\s+(rm|prune)\b", command):
         deny("command deletes docker volumes",
              "Volumes hold the databases and filestore; deleting them is not reversible.",
-             "To start from a clean test DB use `odoo-harness init --reset`.")
+             "Drop the databases you created by name (dropdb <name>); a human deletes "
+             "volumes.")
     check_push(root, env, command)
     if re.search(r"\bgit\b[^;&|\n]*\bcommit\b[^;&|\n]*--no-verify", command):
         deny("git commit --no-verify",

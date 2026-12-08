@@ -10,7 +10,7 @@ This file is the contract between the humans and the agents working on this repo
 - Third-party addons (OCA and vendors, may be changed): `{{THIRD_PARTY_ADDONS}}`
 - Odoo Enterprise (read-only, outside the repository): `{{ENTERPRISE_DIR}}`
 - Test database: `{{TEST_DB}}` with demo data (disposable, recreated by `odoo-harness init --reset`)
-- Dev database (dev DB mode only, `DEV_DB` in a developer's `harness/dev.local.env`): the e2e tests run on it; a neutralized copy of the client's data, updated with `-u` by verify, never dropped or reset. The test database then lives on the dev stack's PostgreSQL too.
+- Dev database (dev DB mode only, `DEV_DB` in a developer's `harness/dev.local.env`): the harness works on it alone, like the developer: the Odoo tests and the e2e tests run there. A neutralized copy of the client's data, without demo data; verify installs the modules changed on the branch that it lacks and updates the others; never dropped or reset. There is no test database in this mode.
 - Git: task branches, named after the task, start from `{{BASE_BRANCH}}`; merge requests target it (GitLab project `{{GITLAB_PROJECT}}`)
 
 ## Commands
@@ -18,7 +18,7 @@ This file is the contract between the humans and the agents working on this repo
 |---|---|
 | Start / initialize | `odoo-harness init` |
 | Quick health check | `odoo-harness init --check` |
-| Reset the test DB | `odoo-harness init --reset` |
+| Reset the test DB (and drop what older harness versions left) | `odoo-harness init --reset` |
 | Verify (3 layers) | `odoo-harness verify` |
 | Feature workflow | `odoo-harness feature status \| add \| start \| block \| verify` |
 | Web UI | http://localhost:<ODOO_PORT> (`harness/dev.local.env`, default 18069) |
@@ -27,13 +27,13 @@ This file is the contract between the humans and the agents working on this repo
 `odoo-harness init` ends with `✓ baseline OK`, which means:
 - the `db` (not in dev DB mode) and `odoo` containers are running and Odoo answers on `/web/login`;
 - in dev DB mode: the dev DB is reachable and neutralized;
-- the test DB exists and every custom module installs without error;
+- the test DB exists and every custom module installs without error (in dev DB mode: every custom module the dev DB has installed updates there);
 - `odoo-harness verify` passes on the current code.
 
 ## Off-limits
 - Odoo core and Odoo Enterprise: extend them in custom modules.
 - Deployment files, changed by a human: `{{PROTECTED_PATHS}}`.
-- Any database other than the test DB, including the dev stack's database, except the dev DB (`DEV_DB`) that `odoo-harness verify` updates for the e2e tests. Never drop, reset or restore the dev DB: a human does.
+- Dropping, resetting or restoring the dev DB (`DEV_DB`): a human does. Any other database may be created and dropped as needed.
 - Credentials: never write a token or password in a tracked file.
 
 ## Ready means

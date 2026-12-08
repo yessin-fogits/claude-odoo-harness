@@ -402,7 +402,7 @@ def cmd_verify(args):
         raise RedPen("features", f"{feat['id']} is {feat['state']}, not in_progress",
                      "Only the feature being worked on can be verified into passing.",
                      f"Start it first: odoo-harness feature start {feat['id']}")
-    cmd = verify_command() + ["--feature", feat["id"], "--fresh-install"]
+    cmd = verify_command() + ["--feature", feat["id"]]
     for entry in feat["verification"]:
         kind, target = hlib.parse_verification(entry)
         cmd += ["--e2e", target] if kind == "e2e" else ["--tags", target]

@@ -168,7 +168,7 @@ def test_static_checks_only_cover_changed_modules(hrepo):
     assert result.returncode == 1 and "no-debug-leftovers" in result.stderr
 
 
-def test_feature_tests_modules_that_depend_on_the_change(hrepo):
+def test_feature_runs_only_its_own_tests(hrepo):
     other = hrepo.path / OTHER
     other.mkdir()
     (other / "__manifest__.py").write_text("{'name': 'o', 'depends': ['demo_mod']}")
@@ -179,9 +179,27 @@ def test_feature_tests_modules_that_depend_on_the_change(hrepo):
     result = hrepo.feature("verify", "F-T1-1")
     assert result.returncode == 0, result.stderr
     odoo = [c for c in hrepo.calls() if "--test-tags" in c][0]
-    assert odoo[odoo.index("-u") + 1] == "demo_mod,other_mod"
-    assert odoo[odoo.index("--test-tags") + 1] == "/demo_mod:TestThing,/demo_mod,/other_mod"
-    assert "modules depending on the change are tested too: other_mod" in result.stdout
+    # only the changed module is loaded (Odoo updates other_mod with it), and only the tests
+    # the feature declares run: not every test of demo_mod, nor other_mod's
+    assert odoo[odoo.index("-u") + 1] == "demo_mod"
+    assert odoo[odoo.index("--test-tags") + 1] == "/demo_mod:TestThing"
+    report = json.loads((hrepo.path / ".harness/last-verify.json").read_text())
+    assert report["tested_modules"] == ["demo_mod"]
+
+
+def test_feature_without_odoo_tests_is_verified_by_its_e2e_test(hrepo):
+    result = hrepo.feature("add", "--task", "T1", "--behavior", "x",
+                           "--verify", "e2e: e2e/test_T1_1_thing.py")
+    assert result.returncode == 0, result.stderr
+    (hrepo.path / "e2e/test_T1_1_thing.py").write_text("def test_thing(odoo_page):\n    pass\n")
+    hrepo.feature("start", "F-T1-1")
+    touch(hrepo)
+    result = hrepo.feature("verify", "F-T1-1")
+    assert result.returncode == 0, result.stderr
+    odoo = [c for c in hrepo.calls() if "odoo" in c and "-u" in c][0]
+    assert "--test-tags" not in odoo and odoo[odoo.index("-u") + 1] == "demo_mod"
+    assert "the feature declares no Odoo test, its e2e test verifies it" in result.stdout
+    assert "e2e" in hrepo.services_run()
 
 
 def third_party_module(hrepo):
@@ -201,10 +219,10 @@ def test_feature_updates_and_tests_changed_third_party_modules(hrepo):
     result = hrepo.feature("verify", "F-T1-1")
     assert result.returncode == 0, result.stderr
     odoo = [c for c in hrepo.calls() if "--test-tags" in c][0]
-    assert odoo[odoo.index("-u") + 1] == "demo_mod,other_mod,web_x"
-    assert "/web_x" in odoo[odoo.index("--test-tags") + 1].split(",")
-    assert "third-party modules changed on this branch are updated and tested: web_x" \
-        in result.stdout
+    # the changed third-party module, and demo_mod for the feature's declared test
+    assert odoo[odoo.index("-u") + 1] == "demo_mod,web_x"
+    assert odoo[odoo.index("--test-tags") + 1] == "/demo_mod:TestThing"
+    assert "third-party modules changed on this branch are updated: web_x" in result.stdout
     assert "no custom module changed on this branch" in result.stdout  # not linted
     report = json.loads((hrepo.path / ".harness/last-verify.json").read_text())
     assert report["changed_modules"] == [] and report["changed_third_party_modules"] == ["web_x"]
@@ -526,17 +544,17 @@ def test_init_creates_the_local_file_only_where_git_ignores_it(hrepo):
 
 
 def test_without_dev_db_the_harness_keeps_its_own_postgres(hrepo):
-    assert hrepo.verify("--fresh-install").returncode == 0
+    assert hrepo.verify().returncode == 0
     assert hrepo.compose_files() == ["docker-compose.yml", "docker-compose.own-db.yml"]
     conf = (hrepo.path / ".harness/odoo.conf").read_text()
     assert "db_host = db\n" in conf and "dbfilter = ^harness_test$" in conf
-    assert not (hrepo.path / ".harness/odoo-nodemo.conf").exists()
-    # psql in the harness's own db container, as before the dev DB mode
-    drops = [c for c in hrepo.calls() if "DROP" in " ".join(c)]
-    assert drops and all(c[c.index("--env-file") + 2:][:3] == ["exec", "-T", "db"] for c in drops)
+    runs = odoo_runs(hrepo)
+    assert runs and all(r[0] == "harness_test" for r in runs)
+    # no fresh-install or template database any more
+    assert not [c for c in hrepo.calls() if "DROP" in " ".join(c) or "CREATE" in " ".join(c)]
 
 
-def test_dev_mode_runs_e2e_on_the_dev_db(hrepo, tmp_path):
+def test_dev_mode_works_on_the_dev_db_only(hrepo, tmp_path):
     dev_mode(hrepo)
     e2e_env = tmp_path / "e2e-env.jsonl"
     result = hrepo.verify(fake_e2e_env=e2e_env)
@@ -544,27 +562,66 @@ def test_dev_mode_runs_e2e_on_the_dev_db(hrepo, tmp_path):
     assert hrepo.compose_files() == ["docker-compose.yml", "docker-compose.dev-db.yml",
                                      "docker-compose.dev-network.yml"]
     conf = (hrepo.path / ".harness/odoo.conf").read_text()
-    assert "db_host = pg_dev\n" in conf and "dbfilter = ^(harness_test|client_dev)$" in conf
+    assert "db_host = pg_dev\n" in conf and "dbfilter = ^client_dev$" in conf
     assert "pg-secret" not in conf and "db_password" not in conf
-    assert ("client_dev", "SELECT value FROM ir_config_parameter "
-            "WHERE key = 'database.is_neutralized'") in hrepo.psql_calls()
-    runs = [c for c in hrepo.calls() if "odoo" in c and "-u" in c]
-    assert [c[c.index("-d") + 1] for c in runs] == ["harness_test", "client_dev"]
-    # no demo data into the client's copy, even for a dependency that -u installs
-    assert "--config=/etc/odoo/odoo-nodemo.conf" in runs[1]
-    assert "--config=/etc/odoo/odoo-nodemo.conf" not in runs[0]
-    nodemo = (hrepo.path / ".harness/odoo-nodemo.conf").read_text()
+    # no demo data into the client's copy, even for a module the harness installs
     expected = ("with_demo = False" if tuple(map(int, ODOO_VERSION.split("."))) >= (19, 0)
                 else "without_demo = all")
-    assert expected in nodemo and expected not in conf
+    assert expected in conf
+    assert ("client_dev", "SELECT value FROM ir_config_parameter "
+            "WHERE key = 'database.is_neutralized'") in hrepo.psql_calls()
+    # one Odoo run: L2 updates the modules and runs their tests on the dev DB, L3 reuses it
+    runs = odoo_runs(hrepo)
+    assert runs == [["client_dev", "-u", "demo_mod", "--test-tags", "/demo_mod",
+                     "--stop-after-init"]]
     assert json.loads(e2e_env.read_text()) == {"HARNESS_E2E_DB": "client_dev",
                                               "HARNESS_E2E_LOGIN": "bot",
                                               "HARNESS_E2E_PASSWORD": "pw"}
     report = json.loads((hrepo.path / ".harness/last-verify.json").read_text())
     # the report becomes committed evidence: it never names a developer's own database
+    assert report["layers"]["runtime"]["db"] == "DEV_DB"
     assert report["layers"]["system"]["e2e_db"] == "DEV_DB"
     assert "client_dev" not in json.dumps(report)
     assert "on 'client_dev'" in result.stdout
+    assert not [sql for _db, sql in hrepo.psql_calls() if "DROP" in sql.upper()]
+
+
+def test_dev_mode_installs_a_changed_module_the_dev_db_lacks(hrepo):
+    dev_mode(hrepo)
+    add_feature(hrepo)
+    hrepo.commit("add feature")
+    hrepo.feature("start", "F-T1-1")
+    thing = hrepo.path / "extra-addons/client/demo_mod/models/thing.py"
+    thing.write_text(thing.read_text() + "\n")
+    result = hrepo.verify("--feature", "F-T1-1", "--tags", "/demo_mod",
+                          "--e2e", "e2e/test_T1_1_thing.py", fake_installed="")
+    assert result.returncode == 0, result.stderr
+    assert odoo_runs(hrepo) == [["client_dev", "-i", "demo_mod", "--test-tags", "/demo_mod",
+                                 "--stop-after-init"]]
+
+
+def test_dev_mode_leaves_out_unchanged_modules_the_dev_db_lacks(hrepo):
+    dev_mode(hrepo)
+    result = hrepo.verify(fake_installed="")
+    assert result.returncode == 0, result.stderr
+    assert "not installed on 'client_dev', so not tested: demo_mod" in result.stdout
+    assert "L2 runtime: no custom module to test, skipped" in result.stdout
+    # never installed into the client's copy: it is not this branch's change
+    assert not [r for r in odoo_runs(hrepo) if "-i" in r]
+
+
+def test_dev_mode_l3_updates_the_dev_db_when_l2_did_not_run(hrepo):
+    dev_mode(hrepo)
+    assert hrepo.verify("--only", "3").returncode == 0
+    assert odoo_runs(hrepo) == [["client_dev", "-u", "demo_mod", "--stop-after-init"]]
+
+
+def test_dev_mode_failing_odoo_tests_explain_the_missing_demo_data(hrepo):
+    dev_mode(hrepo)
+    result = hrepo.verify(fake_odoo_log="2026-10-27 10:00:00,100 42 INFO client_dev "
+                          "odoo.tests.result: 1 failed, 0 error(s) of 3 tests\n")
+    assert result.returncode == 1
+    assert "without demo data" in result.stderr
 
 
 def test_odoo_source_dir_mounts_the_dev_stack_odoo(hrepo):
@@ -582,14 +639,122 @@ def test_dev_mode_without_network_reaches_postgres_through_the_host(hrepo):
     assert hrepo.compose_files() == ["docker-compose.yml", "docker-compose.dev-db.yml"]
 
 
-def test_dev_db_is_never_dropped(hrepo):
+def test_dev_db_updated_from_another_branch_runs_l2_and_l3_again(hrepo):
     dev_mode(hrepo)
-    assert hrepo.verify("--fresh-install").returncode == 0
-    drops = [sql for _db, sql in hrepo.psql_calls() if "DROP" in sql.upper()]
-    # the fresh DB and the template DBs of the fresh install, never the dev DB
-    assert drops and all(re.search(r'"harness_test_(fresh|tpl_[0-9a-f]{12}_build)"', sql)
-                         for sql in drops)
-    assert not [sql for sql in drops if "client_dev" in sql]
+    state = hrepo.path / ".harness/state.json"
+    assert hrepo.verify(harness_no_cache="").returncode == 0
+    # another branch verified on the same dev DB since
+    state.write_text(json.dumps({**json.loads(state.read_text()), "dev_db_branch": "T2"}))
+    hrepo.calls_file.unlink(missing_ok=True)
+    result = hrepo.verify(harness_no_cache="")
+    assert result.returncode == 0, result.stderr
+    assert "L1 static: unchanged" in result.stdout
+    assert "L2 runtime: unchanged" not in result.stdout and "e2e" in hrepo.services_run()
+    # back on this branch's state: cached again
+    hrepo.calls_file.unlink(missing_ok=True)
+    result = hrepo.verify(harness_no_cache="")
+    assert result.stdout.count("not run again") == 3
+
+
+def test_evidence_lists_the_modules_actually_tested(hrepo):
+    dev_mode(hrepo)
+    assert hrepo.verify(fake_installed="").returncode == 0
+    report = json.loads((hrepo.path / ".harness/last-verify.json").read_text())
+    assert report["tested_modules"] == []
+    assert hrepo.verify().returncode == 0
+    report = json.loads((hrepo.path / ".harness/last-verify.json").read_text())
+    assert report["tested_modules"] == ["demo_mod"]
+
+
+def test_a_failed_e2e_after_a_branch_change_is_not_followed_by_the_old_pass(hrepo):
+    dev_mode(hrepo)
+    state = hrepo.path / ".harness/state.json"
+    assert hrepo.verify(harness_no_cache="").returncode == 0
+    state.write_text(json.dumps({**json.loads(state.read_text()), "dev_db_branch": "T2"}))
+    assert hrepo.verify(harness_no_cache="", fake_e2e_rc=1,
+                        fake_e2e_out="1 failed in 1s\n").returncode == 1
+    hrepo.calls_file.unlink(missing_ok=True)
+    result = hrepo.verify(harness_no_cache="")
+    assert "L3 system: unchanged" not in result.stdout and "e2e" in hrepo.services_run()
+
+
+@pytest.mark.parametrize("tags,modules", [
+    (["/demo_mod"], {"demo_mod"}),
+    (["post_install/demo_mod:TestThing.test_x"], {"demo_mod"}),
+    (["/demo_mod,-/other_mod"], {"demo_mod"}),
+    (["+at_install/a, -standard"], {"a"}),
+])
+def test_tagged_modules_reads_test_tags_selectors(tags, modules):
+    assert verify.tagged_modules(tags) == modules
+
+
+def test_the_test_db_gets_every_module_it_lacks(hrepo):
+    # a module pulled from the base branch since init: the disposable test DB installs it
+    result = hrepo.verify(fake_installed="")
+    assert result.returncode == 0, result.stderr
+    assert odoo_runs(hrepo)[0][:3] == ["harness_test", "-i", "demo_mod"]
+
+
+def test_a_module_marked_for_removal_stops_the_update(hrepo):
+    dev_mode(hrepo)
+    result = hrepo.verify(fake_to_remove="crm")
+    assert result.returncode == 1
+    assert "has modules marked for removal: crm" in result.stderr
+    assert odoo_runs(hrepo) == []
+
+
+def test_a_feature_tagging_a_module_the_db_lacks_fails(hrepo):
+    dev_mode(hrepo)
+    result = hrepo.verify("--tags", "/demo_mod", fake_installed="")
+    assert result.returncode == 1
+    assert "the feature's tests are in demo_mod, not installed on 'client_dev'" in result.stderr
+
+
+def test_the_server_runs_crons_on_the_harness_db_only(hrepo):
+    dev_mode(hrepo)
+    assert hrepo.verify().returncode == 0
+    assert "db_name = client_dev\n" in (hrepo.path / ".harness/odoo.conf").read_text()
+
+
+def test_a_comma_in_the_dev_db_name_is_refused(hrepo):
+    dev_mode(hrepo, DEV_DB="client_dev,other")
+    result = hrepo.verify()
+    assert result.returncode == 1 and "DEV_DB must not hold a comma" in result.stderr
+
+
+def test_leftover_databases_of_older_versions(hrepo, monkeypatch):
+    monkeypatch.setattr(verify.hlib, "REPO_ROOT", hrepo.path)
+    names = ["harness_test", "harness_test_fresh", "harness_test_tpl_0123456789ab",
+             "harness_test_tpl_0123456789ab_build", "harness_test_tpl_x", "harness_test_fresh2",
+             "client_dev", "t11011_odoo_0305", "postgres"]
+    own = {"TEST_DB": "harness_test", "DEV_DB": ""}
+    assert verify.hlib.leftover_dbs(own, names) == [
+        "harness_test_fresh", "harness_test_tpl_0123456789ab",
+        "harness_test_tpl_0123456789ab_build"]
+    # dev DB mode has no test DB: it goes too, never the dev DB
+    dev = {"TEST_DB": "harness_test", "DEV_DB": "client_dev"}
+    assert verify.hlib.leftover_dbs(dev, names)[0] == "harness_test"
+    assert verify.hlib.leftover_dbs({"TEST_DB": "harness_test", "DEV_DB": "HARNESS_TEST"},
+                                    names)[0] == "harness_test_fresh"
+    assert verify.hlib.leftover_dbs({"TEST_DB": "../x", "DEV_DB": ""}, ["../x_fresh"]) == []
+
+
+def test_reset_drops_the_leftovers_then_their_filestore(hrepo):
+    dev_mode(hrepo)
+    result = hlib_cmd(hrepo, "leftovers", fake_databases="client_dev\nharness_test\n"
+                      "harness_test_tpl_0123456789ab\nother\n")
+    assert result.returncode == 0, result.stderr
+    drops = [sql for _db, sql in hrepo.psql_calls() if "DROP" in sql]
+    assert drops == ['DROP DATABASE IF EXISTS "harness_test" WITH (FORCE)',
+                     'DROP DATABASE IF EXISTS "harness_test_tpl_0123456789ab" WITH (FORCE)']
+    removed = [c[-1] for c in hrepo.calls() if "rm" in c]
+    assert removed == ["/var/lib/odoo/filestore/harness_test",
+                       "/var/lib/odoo/filestore/harness_test_tpl_0123456789ab"]
+    # a drop that fails keeps the filestore
+    hrepo.calls_file.unlink(missing_ok=True)
+    result = hlib_cmd(hrepo, "leftovers", fake_databases="harness_test\n", fake_drop_rc=1)
+    assert "cannot drop 'harness_test'" in result.stderr
+    assert not [c for c in hrepo.calls() if "rm" in c]
 
 
 def test_dev_db_not_neutralized_blocks_the_e2e_layer(hrepo):
@@ -611,10 +776,7 @@ def test_dev_db_missing_or_unreachable_blocks_the_e2e_layer(hrepo):
 
 @pytest.mark.parametrize("values,secrets,message", [
     ({}, "", "DEV_ODOO_LOGIN is not set"),
-    ({"DEV_DB": "harness_test"}, DEV_SECRETS, "DEV_DB and TEST_DB must differ"),
     ({"DEV_DATA_DIR": "/nowhere/odoo"}, DEV_SECRETS, "DEV_DATA_DIR /nowhere/odoo is not a directory"),
-    ({"TEST_DB": "../x"}, DEV_SECRETS, "TEST_DB must be set and must not be a path"),
-    ({"TEST_DB": ""}, DEV_SECRETS, "TEST_DB must be set"),
 ])
 def test_incomplete_dev_settings_are_refused(hrepo, values, secrets, message):
     dev_mode(hrepo, secrets=secrets, **values)
@@ -646,9 +808,8 @@ def test_dev_db_last_updated_from_another_branch_warns(hrepo):
 @pytest.mark.parametrize("dev_db,test_db,problems", [
     ("stca-sta-22092026-dup", "harness_test", []),
     ("Client.Dev-2026", "harness-test", []),
-    ("client_dev", "", ["TEST_DB must be set and must not be a path (/, . or ..)"]),
-    ("client_dev", "../data", ["TEST_DB must be set and must not be a path (/, . or ..)"]),
-    ("client_dev", "..", ["TEST_DB must be set and must not be a path (/, . or ..)"]),
+    # the test DB is not used in dev DB mode
+    ("client_dev", "", []),
 ])
 def test_dev_config_accepts_any_database_name(hrepo, monkeypatch, dev_db, test_db, problems):
     monkeypatch.setattr(verify.hlib, "REPO_ROOT", hrepo.path)
@@ -662,63 +823,22 @@ def test_dev_config_accepts_any_database_name(hrepo, monkeypatch, dev_db, test_d
 def test_dbfilter_matches_the_database_names_literally():
     conf = verify.hlib.render_odoo_conf({"TEST_DB": "harness_test", "DEV_DB": "client.dev-1",
                                          "DEV_DB_HOST": "pg_dev", "ODOO_VERSION": ODOO_VERSION})
-    assert re.search(r"dbfilter = (.*)", conf).group(1) == r"^(harness_test|client\.dev\-1)$"
+    assert re.search(r"dbfilter = (.*)", conf).group(1) == r"^client\.dev\-1$"
 
 
-# --- fresh-DB install from a template database ---------------------------------------
+# --- Odoo runs and module dependencies ---------------------------------------------
 
 def odoo_runs(hrepo):
     out = []
     for argv in hrepo.calls():
         args = argv[argv.index("--env-file") + 2:]
-        if args[0] == "run" and "odoo" in args and "--entrypoint=sh" not in args:
+        if args[0] == "run" and "odoo" in args and "--entrypoint=sh" not in args \
+                and "-d" in args:
             out.append(args[args.index("-d") + 1:])
     return out
 
 
-def all_sql(hrepo):
-    return [c[-1] for c in hrepo.calls() if "psql" in c or "--entrypoint=sh" in c]
-
-
-def test_fresh_install_builds_the_template_once_then_copies_it(hrepo):
-    assert hrepo.verify("--fresh-install").returncode == 0
-    runs = odoo_runs(hrepo)
-    build = [r for r in runs if r[0].endswith("_build")]
-    assert len(build) == 1 and re.fullmatch(r"harness_test_tpl_[0-9a-f]{12}_build", build[0][0])
-    assert build[0][1:3] == ["-i", "base"]
-    template = build[0][0].removesuffix("_build")
-    sql = all_sql(hrepo)
-    assert f'ALTER DATABASE "{template}_build" RENAME TO "{template}"' in sql
-    assert f'CREATE DATABASE "harness_test_fresh" TEMPLATE "{template}"' in sql
-    assert runs[-1] == ["harness_test_fresh", "-i", "demo_mod", "--stop-after-init"]
-
-    hrepo.calls_file.unlink(missing_ok=True)
-    result = hrepo.verify("--fresh-install", fake_template_exists="1")
-    assert result.returncode == 0, result.stderr
-    assert "copied from the template DB" in result.stdout
-    runs = odoo_runs(hrepo)
-    assert not [r for r in runs if r[0].endswith("_build")]
-    assert runs[-1] == ["harness_test_fresh", "-i", "demo_mod", "--stop-after-init"]
-    assert f'CREATE DATABASE "harness_test_fresh" TEMPLATE "{template}"' in all_sql(hrepo)
-
-
-def test_a_template_that_cannot_be_built_falls_back_to_the_full_install(hrepo):
-    result = hrepo.verify("--fresh-install", fake_fresh_log="2026-10-27 10:00:00,100 42 ERROR "
-                          "harness_test_tpl odoo.modules.loading: boom\n")
-    # the full install reports the error
-    assert result.returncode == 1
-    runs = odoo_runs(hrepo)
-    assert runs[-1] == ["harness_test_fresh", "-i", "demo_mod", "--stop-after-init"]
-    assert not [s for s in all_sql(hrepo) if "TEMPLATE" in s or "RENAME" in s]
-
-
-def test_old_templates_are_dropped_when_a_new_one_is_built(hrepo):
-    assert hrepo.verify("--fresh-install",
-                        fake_templates="harness_test_tpl_000000000000").returncode == 0
-    assert 'DROP DATABASE IF EXISTS "harness_test_tpl_000000000000" WITH (FORCE)' in all_sql(hrepo)
-
-
-def test_template_holds_the_dependencies_not_the_tested_modules(hrepo, monkeypatch):
+def test_dependencies_of_the_tested_modules(hrepo, monkeypatch):
     monkeypatch.setattr(verify.hlib, "REPO_ROOT", hrepo.path)
     env = {"CUSTOM_ADDONS": "extra-addons/client", "THIRD_PARTY_ADDONS": "extra-addons/oca",
            "TEST_DB": "harness_test", "ODOO_IMAGE": "img", "ODOO_VERSION": ODOO_VERSION,
@@ -728,23 +848,14 @@ def test_template_holds_the_dependencies_not_the_tested_modules(hrepo, monkeypat
                           ("extra-addons/oca/web_y", ["web"])):
         (hrepo.path / path).mkdir(parents=True)
         (hrepo.path / path / "__manifest__.py").write_text(repr({"depends": depends}))
-    assert verify.template_modules(env, ["sale_x", "sale_x_report"]) == [
+    assert verify.dependencies(env, ["sale_x", "sale_x_report"]) == [
         "sale_stock", "web", "web_y"]
-    assert verify.template_modules(env, ["demo_mod"]) == ["base"]
-    # a changed dependency, or another image, builds another template
-    modules = verify.template_modules(env, ["sale_x"])
-    before = verify.template_name(env, modules)
-    assert before == verify.template_name(env, modules)
-    (hrepo.path / "extra-addons/oca/web_y/models.py").write_text("x = 1\n")
-    after = verify.template_name(env, modules)
-    assert after != before
-    assert verify.template_name({**env, "ODOO_IMAGE": "img2"}, modules) != after
+    assert verify.dependencies(env, ["demo_mod"]) == ["base"]
 
 
 # --- layers whose inputs did not change ----------------------------------------------
 
-FEATURE_ARGS = ("--feature", "F-T1-1", "--tags", "/demo_mod", "--e2e", "e2e/test_T1_1_thing.py",
-                "--fresh-install")
+FEATURE_ARGS = ("--feature", "F-T1-1", "--tags", "/demo_mod", "--e2e", "e2e/test_T1_1_thing.py")
 
 
 def test_unchanged_layers_are_not_run_again(hrepo):

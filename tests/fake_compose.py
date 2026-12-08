@@ -2,16 +2,17 @@
 """Stand-in for `docker compose` in tests: replays canned output, records calls.
 
 Environment: FAKE_CALLS (file to append argv as JSON lines) and per command
-FAKE_PYLINT_OUT, FAKE_ODOO_LOG / FAKE_ODOO_RC, FAKE_FRESH_LOG, FAKE_E2E_OUT /
+FAKE_PYLINT_OUT, FAKE_ODOO_LOG / FAKE_ODOO_RC, FAKE_E2E_OUT /
 FAKE_E2E_RC, FAKE_SERVER_LOG; psql runs (hlib.psql_args): FAKE_DB_EXISTS / FAKE_PSQL_RC,
-FAKE_NEUTRALIZED, FAKE_TEMPLATE_EXISTS (the template DB of the fresh install, both modes;
-default: missing). In guide mode (--env=HARNESS_GUIDE_DIR=...) the e2e run
+FAKE_NEUTRALIZED, FAKE_INSTALLED (the installed modules of the dev DB, space-separated;
+default: every module asked about), FAKE_TO_REMOVE, FAKE_DATABASES (SELECT datname), FAKE_DROP_RC. In guide mode (--env=HARNESS_GUIDE_DIR=...) the e2e run
 writes FAKE_GUIDE_STEPS (JSON list of captions, default two) like the harness_guide plugin;
 `e2e python harness/guide_pdf.py HTML PDF` writes a fake PDF unless FAKE_PDF_RC is set.
 """
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -33,10 +34,16 @@ def reply(text, rc=0):
 if command in ("run", "exec") and ("--entrypoint=sh" in args or "psql" in args):
     # hlib.psql_args: the SQL statement is the last argument
     sql = args[-1]
-    if "pg_database" in sql and "_tpl_" in sql and "string_agg" not in sql:
-        reply(os.environ.get("FAKE_TEMPLATE_EXISTS", ""))
-    if "string_agg" in sql:
-        reply(os.environ.get("FAKE_TEMPLATES", ""))
+    if "ir_module_module" in sql:
+        asked = re.findall(r"'(\w+)'", sql.split(" IN ", 1)[1])
+        installed = os.environ.get("FAKE_INSTALLED")
+        rows = [f"{m}|installed" for m in asked if installed is None or m in installed.split()]
+        rows += [f"{m}|to remove" for m in os.environ.get("FAKE_TO_REMOVE", "").split()]
+        reply("\n".join(rows))
+    if "SELECT datname" in sql:
+        reply(os.environ.get("FAKE_DATABASES", ""))
+    if "DROP DATABASE" in sql:
+        reply("", int(os.environ.get("FAKE_DROP_RC", "0")))
     if command == "exec":
         reply(os.environ.get("FAKE_EXEC_OUT", ""))
     if "is_neutralized" in sql:
@@ -50,8 +57,6 @@ if command == "run":
         out = os.environ.get("FAKE_PYLINT_OUT", "")
         reply(out, 16 if out else 0)
     if service == "odoo":
-        if "-i" in args:
-            reply(os.environ.get("FAKE_FRESH_LOG", ""))
         reply(os.environ.get("FAKE_ODOO_LOG", DEFAULT_ODOO_LOG),
               int(os.environ.get("FAKE_ODOO_RC", "0")))
     if service == "e2e":
